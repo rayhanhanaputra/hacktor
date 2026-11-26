@@ -32,3 +32,5 @@ export const IconDownload = ({ size }: P) => (<svg {...base(size)}><path d="M12 
 export const IconCopy = ({ size }: P) => (<svg {...base(size)}><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V5a1 1 0 00-1-1H5a1 1 0 00-1 1v10a1 1 0 001 1h3" /></svg>);
 export const IconRefresh = ({ size }: P) => (<svg {...base(size)}><path d="M20 11a8 8 0 00-14.9-3.5M4 4v4h4M4 13a8 8 0 0014.9 3.5M20 20v-4h-4" /></svg>);
 export const IconTrash = ({ size }: P) => (<svg {...base(size)}><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" /></svg>);
+export const IconMenu = ({ size }: P) => (<svg {...base(size)}><path d="M4 6h16M4 12h16M4 18h16" /></svg>);
+export const IconLogout = ({ size }: P) => (<svg {...base(size)}><path d="M9 4H6a2 2 0 00-2 2v12a2 2 0 002 2h3M16 17l5-5-5-5M21 12H9" /></svg>);

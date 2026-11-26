@@ -2,9 +2,10 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { IconBug, IconHome, IconPlus, IconScan, IconSettings } from "@/components/icons";
-import { Logo, LogoMark } from "@/components/Logo";
-import { api, type Health, type Stats, usePoll } from "@/lib/api";
+import { useEffect, useState } from "react";
+import { IconBug, IconHome, IconLogout, IconMenu, IconPlus, IconScan, IconSettings } from "@/components/icons";
+import { LogoMark } from "@/components/Logo";
+import { api, type Stats, usePoll } from "@/lib/api";
 
 const NAV = [
   { href: "/", label: "Dashboard", icon: IconHome, match: (p: string) => p === "/" },
@@ -13,70 +14,101 @@ const NAV = [
   { href: "/settings", label: "Settings", icon: IconSettings, match: (p: string) => p.startsWith("/settings") },
 ];
 
+const KEY = "hacktor.sidebar.collapsed";
+
 export default function Sidebar() {
   const path = usePathname();
-  const health = usePoll<Health>("/health", 15000).data;
   const stats = usePoll<Stats>("/stats", 8000).data;
   const me = usePoll<{ user: { username: string } }>("/auth/me", 60000).data?.user;
+  const [collapsed, setCollapsed] = useState(false); // desktop rail
+  const [open, setOpen] = useState(false);           // mobile drawer
+  const [openedAt, setOpenedAt] = useState(path);    // drawer closes when the route changes
+
+  // restore the remembered desktop preference after mount (keeps SSR markup stable)
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(KEY) === "1") setCollapsed(true); // eslint-disable-line react-hooks/set-state-in-effect
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const drawerOpen = open && openedAt === path;
+  const openDrawer = () => { setOpenedAt(path); setOpen(true); };
+
+  const toggleRail = () => {
+    setCollapsed((c) => {
+      try { localStorage.setItem(KEY, c ? "0" : "1"); } catch {}
+      return !c;
+    });
+  };
+  // the same hamburger closes the drawer on mobile and collapses the rail on desktop
+  const onBurger = () => (window.matchMedia("(max-width: 860px)").matches ? setOpen(false) : toggleRail());
+
   const logout = async () => {
     await api("/auth/logout", { method: "POST", noRedirect: true }).catch(() => {});
     // full reload on purpose: drops all in-memory data from the previous session
     // eslint-disable-next-line @next/next/no-location-assign-relative-destination
     window.location.assign("/login");
   };
-  const sandbox = !!health && health.docker.ok && health.docker.image_built;
-  const sys: [string, "ok" | "bad" | "warn" | "off", string][] = [
-    ["Claude Code", !health ? "off" : health.engines.claude ? "ok" : "bad", !health ? "…" : health.engines.claude ? "ready" : "not found"],
-    ["Codex", !health ? "off" : health.engines.codex ? "ok" : "bad", !health ? "…" : health.engines.codex ? "ready" : "not found"],
-    ["Sandbox", !health ? "off" : sandbox ? "ok" : "warn", !health ? "…" : sandbox ? "ready" : health.docker.ok ? "image not built" : "no docker"],
-  ];
+
+  const badge = (href: string) =>
+    href === "/vulnerabilities" && stats?.needs_review ? <span className="count" title={`${stats.needs_review} need review`}>{stats.needs_review}</span>
+      : href === "/audits" && (stats?.running || stats?.queued) ? <span className="count ok" title="running / queued">{stats.running + stats.queued}</span>
+        : null;
+
   return (
     <>
-      <aside className="side">
-        <Link href="/" className="side-brand" aria-label="hacktor home"><Logo size={30} /></Link>
-        <div className="side-cta"><Link href="/audits/new"><IconPlus size={16} />New audit</Link></div>
+      <div className="mobile-bar">
+        <button className="burger" onClick={openDrawer} aria-label="Open menu" aria-expanded={drawerOpen}><IconMenu size={20} /></button>
+        <Link href="/" className="row" style={{ gap: 9, fontWeight: 700, fontSize: 17 }}><LogoMark size={24} />hacktor</Link>
+      </div>
+      <div className={`backdrop ${drawerOpen ? "open" : ""}`} onClick={() => setOpen(false)} aria-hidden="true" />
+
+      <aside className={`side ${collapsed ? "collapsed" : ""} ${drawerOpen ? "open" : ""}`} aria-label="Main navigation">
+        <div className="side-top">
+          <Link href="/" className="side-brand" aria-label="hacktor home" title="hacktor">
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+              <LogoMark size={28} />
+              <span className="word" style={{ fontWeight: 700, fontSize: 21, letterSpacing: "-0.03em" }}>hacktor</span>
+            </span>
+          </Link>
+          <button className="burger" onClick={onBurger} aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"} title={collapsed ? "Expand" : "Collapse"}>
+            <IconMenu size={20} />
+          </button>
+        </div>
+
+        <div className="side-cta">
+          <Link href="/audits/new" title="New audit"><IconPlus size={16} /><span className="label">New audit</span></Link>
+        </div>
+
         <nav className="side-nav">
           {NAV.map(({ href, label, icon: Icon, match }) => (
-            <Link key={href} href={href} className={match(path) ? "on" : ""}>
+            <Link key={href} href={href} className={match(path) ? "on" : ""} title={collapsed ? label : undefined} aria-current={match(path) ? "page" : undefined}>
               <Icon size={19} />
-              {label}
-              {href === "/vulnerabilities" && stats?.needs_review ? <span className="count" title="need review">{stats.needs_review}</span> : null}
-              {href === "/audits" && (stats?.running || stats?.queued) ? (
-                <span className="count ok" title="running / queued">{stats.running + stats.queued}</span>
-              ) : null}
+              <span className="label">{label}</span>
+              {badge(href)}
             </Link>
           ))}
         </nav>
-        <div className="side-foot">
-          <div className="side-label">System</div>
-          {sys.map(([k, st, v]) => (
-            <Link href="/settings" className="sys" key={k} title={k === "Sandbox" ? health?.docker.info : undefined}>
-              <span><span className={`led ${st}`} />{k}</span>
-              <span>{v}</span>
-            </Link>
-          ))}
-          {me && (
+
+        {me && (
+          <div className="side-foot">
             <div className="side-user">
-              <span className="avatar" aria-hidden="true">{me.username[0]?.toUpperCase()}</span>
-              <div style={{ minWidth: 0, flex: 1 }}>
+              <Link href="/settings?tab=Account" className="avatar" title={`${me.username} · account`}>{me.username[0]?.toUpperCase()}</Link>
+              <div className="who">
                 <div className="name">{me.username}</div>
                 <Link href="/settings?tab=Account" className="role">Account</Link>
               </div>
-              <button className="btn ghost sm" onClick={logout} title="Log out">Log out</button>
+              <button className="burger" onClick={logout} title="Log out" aria-label="Log out"><IconLogout size={18} /></button>
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </aside>
-      <div className="mobile-bar">
-        <Link href="/"><LogoMark size={26} /></Link>
-        <nav>
-          {NAV.map(({ href, label, match }) => (
-            <Link key={href} href={href} className={match(path) ? "on" : ""}>{label}</Link>
-          ))}
-          <Link href="/audits/new">+ New</Link>
-          <button className="linkbtn" onClick={logout}>Log out</button>
-        </nav>
-      </div>
     </>
   );
 }
