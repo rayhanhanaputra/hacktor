@@ -26,12 +26,19 @@ current code**.
 4. Does it need an impossible state (a value the type or an earlier check excludes)?
 
 Verdict `keep` only if a real attacker can plausibly trigger it. When in doubt about a
-memory-safety bug that looks reachable, keep it: the sandbox decides. Drop anything clearly
+bug that looks reachable and that the sandbox can demonstrate, keep it: the sandbox decides. Drop anything clearly
 prevented, unreachable, or not a security issue, and say why in `reason`.
 
-`sanitizer_detectable` = true if triggering it would produce an ASan/UBSan/MSan report in a
-userspace harness, or a KASAN/UBSAN/Oops report in a kernel (OOB, UAF, double free, UB,
-uninitialised read, NULL deref). Logic and permission bugs are false.
+`sanitizer_detectable` = true if the sandbox can show it **as a crash inside the vulnerable
+code**, which is how reproduction is judged:
+- C/C++/ObjC/unsafe Rust/cgo: an ASan/UBSan/MSan report in a userspace harness, or a
+  KASAN/UBSAN/Oops report in a kernel (OOB, UAF, double free, UB, uninitialised read, NULL deref);
+- Go / Rust: a runtime panic (index out of range, nil dereference, overflow, data race);
+- Java/Kotlin/Python/JavaScript/TypeScript/PHP/Ruby/C# and other managed languages: an
+  uncaught exception or fatal error thrown from the vulnerable function on attacker input
+  (e.g. crash/DoS bugs: unchecked index or cast, null/None dereference, unbounded recursion).
+False for bugs whose harm is not a crash: injection, deserialisation, path traversal, SSRF,
+XSS, auth/permission and other logic bugs. Those are kept for manual validation.
 
 Return the corrected `file` / `line` / `function` if the report was slightly off, otherwise
 repeat the original values.

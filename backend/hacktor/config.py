@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import warnings
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -123,6 +123,32 @@ class CodexSettings(BaseModel):
 
 DOCKER_IMAGE = r"^[a-z0-9][a-z0-9._/:@-]{0,199}$"
 
+# Source files in scope. Every mainstream language, so any repository can be audited.
+DEFAULT_EXTENSIONS = [
+    # memory-unsafe / systems
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".m", ".mm", ".rs", ".go", ".zig", ".swift",
+    # JVM
+    ".java", ".kt", ".kts", ".scala", ".groovy",
+    # web / scripting
+    ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".svelte", ".py", ".php", ".rb", ".pl", ".pm", ".lua",
+    # .NET and others
+    ".cs", ".fs", ".vb", ".dart", ".ex", ".exs", ".erl", ".hs", ".sol",
+]
+DEFAULT_EXCLUDES = [
+    "*/test/*", "*/tests/*", "*/testing/*", "*/__tests__/*", "*/spec/*", "*/third_party/*", "*/vendor/*",
+    "*/node_modules/*", "*/dist/*", "*/build/*", "*/target/*", "*/.venv/*", "*/site-packages/*",
+    "*/docs/*", "*/doc/*", "*/examples/*", "*/samples/*", "*/benchmarks/*",
+    "*/Documentation/*", "*/tools/testing/*", "*_test.*", "*_unittest.*", "*Test.java", "*Tests.java",
+    "*.test.*", "*.spec.*", "*/test_*.py", "*.min.js", "*.d.ts",
+]
+# What older settings stored before every language was in scope (migrated to the lists above).
+LEGACY_EXTENSIONS = [".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".rs", ".go", ".m", ".mm"]
+LEGACY_EXCLUDES = [
+    "*/test/*", "*/tests/*", "*/testing/*", "*/third_party/*", "*/vendor/*",
+    "*/docs/*", "*/doc/*", "*/examples/*", "*/samples/*", "*/benchmarks/*",
+    "*/Documentation/*", "*/tools/testing/*", "*_test.*", "*_unittest.*",
+]
+
 
 class RunConfig(BaseModel):
     # --- engines -------------------------------------------------------------
@@ -140,16 +166,23 @@ class RunConfig(BaseModel):
         description="Only audit these sub-paths, e.g. ['net/ipv4', 'fs/ext4']. "
         "Strongly recommended for huge repos (kernel, browsers).",
     )
-    exclude_globs: list[str] = Field(
-        default_factory=lambda: [
-            "*/test/*", "*/tests/*", "*/testing/*", "*/third_party/*", "*/vendor/*",
-            "*/docs/*", "*/doc/*", "*/examples/*", "*/samples/*", "*/benchmarks/*",
-            "*/Documentation/*", "*/tools/testing/*", "*_test.*", "*_unittest.*",
-        ]
-    )
-    extensions: list[str] = Field(
-        default_factory=lambda: [".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".rs", ".go", ".m", ".mm"]
-    )
+    exclude_globs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDES))
+    extensions: list[str] = Field(default_factory=lambda: list(DEFAULT_EXTENSIONS))
+
+    @field_validator("extensions", mode="before")
+    @classmethod
+    def _exts(cls, v: Any) -> Any:
+        # the old C/C++/Rust/Go-only default (saved settings, re-runs of old audits) means "the default"
+        if v == LEGACY_EXTENSIONS:
+            return list(DEFAULT_EXTENSIONS)
+        if isinstance(v, list):  # accept "java" as well as ".java"
+            return [e if not isinstance(e, str) or e.startswith(".") else "." + e for e in (x.strip() for x in v if isinstance(x, str)) if e]
+        return v
+
+    @field_validator("exclude_globs", mode="before")
+    @classmethod
+    def _excl(cls, v: Any) -> Any:
+        return list(DEFAULT_EXCLUDES) if v == LEGACY_EXCLUDES else v
 
     # --- funnel sizes (the cost knobs) ---------------------------------------
     scout_batch_size: int = Field(60, ge=1, le=500)       # files per scout call

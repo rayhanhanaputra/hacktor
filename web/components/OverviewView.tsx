@@ -39,7 +39,7 @@ export default function OverviewView() {
 
       <div className="stats">
         <Stat k="Open vulnerabilities" v={stats?.open} s="survived cross-engine screening" />
-        <Stat k="Reproduced" v={stats?.reproduced} s="sanitizer-confirmed, unique" dot="var(--sev-critical)" />
+        <Stat k="Reproduced" v={stats?.reproduced} s="crash-confirmed, unique" dot="var(--sev-critical)" />
         <Stat k="Patch verified" v={stats?.patched} s="PoC no longer crashes" dot="var(--good)" />
         <Stat k="Needs review" v={stats?.needs_review} s="awaiting a human" dot="var(--sev-medium)" />
         <Stat k="Reported upstream" v={stats?.reported} s={`${stats?.repos ?? 0} ${stats?.repos === 1 ? "repository" : "repositories"}`} />

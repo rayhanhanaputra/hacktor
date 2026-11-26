@@ -241,7 +241,9 @@ def stage_clone(ctx: Ctx) -> None:
     db.update("runs", ctx.run_id, commit_sha=sha, profile=prof)
     ctx.log("clone", f"HEAD {sha[:12]}: {prof['files']} source files in scope")
     if not prof["files"]:
-        raise RuntimeError("no source files in scope; check include_paths / extensions")
+        raise RuntimeError("no source files in scope: nothing under the include paths matches the file extensions "
+                           f"({', '.join(ctx.cfg.include_paths) or 'whole repository'}; {len(ctx.cfg.extensions)} extensions). "
+                           "Check Include paths, or add the repository's language under Settings → General → File extensions.")
 
 
 # ============================================================================ scout
@@ -497,7 +499,7 @@ def _verdict(sr: sandbox.SandboxResult, f: dict, expected: list[str]) -> tuple[b
                        f"(top frames: {[x.split(' ')[0] for x in sr.frames[:4]]}); this does not count")
     if sr.timed_out:
         return False, "timed out"
-    return False, "ran cleanly, no sanitizer/KASAN report"
+    return False, "ran cleanly: no sanitizer/KASAN report, panic or uncaught exception"
 
 
 def _validate_one(ctx: Ctx, f: dict, prof: dict) -> None:

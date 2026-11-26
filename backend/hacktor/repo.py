@@ -24,9 +24,30 @@ HOT = re.compile(
     rb"get_user|put_user|ioctl|recv|recvfrom|recvmsg|read\(|fread|parse|decode|deserial|"
     rb"unpack|inflate|decompress|skb_|nla_|netlink|setsockopt|getsockopt|mmap|"
     rb"length|len\b|size_t|offset|header|packet|buffer|unsafe|from_raw|transmute|"
-    rb"IPC|Mojo|postMessage|JSON|XML|HTML|URL|image|font|codec)\b",
+    rb"IPC|Mojo|postMessage|JSON|XML|HTML|URL|image|font|codec|"
+    # managed languages / web: injection, deserialization, file and network sinks, auth
+    rb"exec|eval|system|popen|subprocess|shell|Runtime|ProcessBuilder|query|execute|rawQuery|sql|"
+    rb"pickle|yaml|marshal|ObjectInputStream|readObject|unserialize|XMLDecoder|BinaryFormatter|"
+    rb"DocumentBuilder|SAXParser|XMLReader|XPath|innerHTML|dangerouslySetInnerHTML|template|render|"
+    rb"redirect|upload|download|sendFile|readFile|Paths|FileInputStream|open\(|urlopen|HttpClient|fetch|"
+    rb"request|auth|token|password|session|cookie|jwt|csrf|permission|crypto|cipher|random|regex|Pattern|"
+    rb"reflect|Class\.forName|getattr|__proto__|merge|unzip|ZipEntry|extract)\b",
     re.IGNORECASE,
 )
+
+LANGS = {
+    ".c": "C", ".h": "C/C++", ".cc": "C++", ".cpp": "C++", ".cxx": "C++", ".hh": "C++", ".hpp": "C++",
+    ".m": "Objective-C", ".mm": "Objective-C++", ".rs": "Rust", ".go": "Go", ".zig": "Zig", ".swift": "Swift",
+    ".java": "Java", ".kt": "Kotlin", ".kts": "Kotlin", ".scala": "Scala", ".groovy": "Groovy",
+    ".js": "JavaScript", ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript", ".ts": "TypeScript",
+    ".tsx": "TypeScript", ".vue": "Vue", ".svelte": "Svelte", ".py": "Python", ".php": "PHP", ".rb": "Ruby",
+    ".pl": "Perl", ".pm": "Perl", ".lua": "Lua", ".cs": "C#", ".fs": "F#", ".vb": "VB.NET", ".dart": "Dart",
+    ".ex": "Elixir", ".exs": "Elixir", ".erl": "Erlang", ".hs": "Haskell", ".sol": "Solidity",
+}
+BUILD_FILES = ("Makefile", "CMakeLists.txt", "meson.build", "configure.ac", "BUILD.gn", "Cargo.toml", "go.mod",
+               "Kconfig", "moz.build", "BUILD.bazel", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle",
+               "build.sbt", "package.json", "tsconfig.json", "pyproject.toml", "setup.py", "requirements.txt",
+               "composer.json", "Gemfile", "mix.exs", "pubspec.yaml", "Package.swift", "build.zig")
 
 
 def parse_github_url(url: str) -> tuple[str, str]:
@@ -97,16 +118,19 @@ def source_files(repo: Path, cfg: RunConfig) -> list[Path]:
 
 def profile(repo: Path, files: list[Path]) -> dict:
     langs = Counter(p.suffix for p in files)
-    build = [n for n in ("Makefile", "CMakeLists.txt", "meson.build", "configure.ac", "BUILD.gn",
-                         "Cargo.toml", "go.mod", "Kconfig", "moz.build", "BUILD.bazel")
-             if (repo / n).exists()]
+    build = [n for n in BUILD_FILES if (repo / n).exists()]
+    build += sorted({p.name for p in repo.glob("*.csproj")} | {p.name for p in repo.glob("*.sln")})[:5]
+    by_lang = Counter()
+    for ext, n in langs.items():
+        by_lang[LANGS.get(ext, ext)] += n
     loc = 0
     for p in files[:20000]:
         try:
             loc += p.read_bytes().count(b"\n")
         except OSError:
             pass
-    return {"files": len(files), "loc_sampled": loc, "extensions": dict(langs.most_common()), "build_systems": build}
+    return {"files": len(files), "loc_sampled": loc, "extensions": dict(langs.most_common()),
+            "languages": dict(by_lang.most_common()), "build_systems": build}
 
 
 def prerank(repo: Path, files: list[Path], limit: int) -> list[tuple[str, int, int]]:

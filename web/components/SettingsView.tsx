@@ -102,6 +102,11 @@ export default function SettingsView() {
                   </div>
                 )}
               </div>
+              <div>
+                <h2 style={{ fontSize: 16, marginBottom: 4 }}>File extensions in scope</h2>
+                <p className="sub">Source files the audit looks at. Every mainstream language is included by default; remove what you don&apos;t want audited.</p>
+                <ExtensionsField value={d.extensions} onChange={(extensions) => set({ extensions })} />
+              </div>
               <div className="grid-form">
                 {num("Audits at the same time", s.max_parallel_runs, (n) => setS({ ...s, max_parallel_runs: Math.max(1, Math.min(8, n)) }),
                   "Extra audits wait in the queue. 1 is safest for cost.", 1, 1)}
@@ -191,13 +196,13 @@ export default function SettingsView() {
               </div>
               <div>
                 <h2 style={{ fontSize: 16, marginBottom: 4 }}>Validation mode</h2>
-                <p className="sub">Auto uses the KASAN VM for Linux kernel trees and a sanitizer harness for everything else.</p>
+                <p className="sub">Auto uses the KASAN VM for Linux kernel trees and a userspace harness for everything else (any language).</p>
                 <div className="grid-form" style={{ marginTop: 12 }}>
                   <div>
                     <label className="field">Mode</label>
                     <select value={d.validate_mode} onChange={(e) => set({ validate_mode: e.target.value as typeof d.validate_mode })}>
                       <option value="auto">auto</option>
-                      <option value="harness">sanitizer harness (userspace)</option>
+                      <option value="harness">userspace harness (sanitizers, panics, uncaught exceptions)</option>
                       <option value="kernel-vm">KASAN VM (Linux kernel)</option>
                     </select>
                   </div>
@@ -369,6 +374,19 @@ function StorageCard() {
         <button className="btn danger" disabled={busy || !st.docker || !st.kernel_volumes.length} onClick={() => prune(true)}>Delete kernel caches</button>
         {msg && <span className={`tag ${msg.ok ? "good" : "bad"}`} style={{ whiteSpace: "normal" }}>{msg.t}</span>}
       </div>
+    </div>
+  );
+}
+
+/** Comma/space separated list, edited as text so typing isn't interrupted; saved as [".java", ...]. */
+function ExtensionsField({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
+  const [text, setText] = useState(value.join(" "));
+  const parse = (s: string) => [...new Set(s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean).map((x) => (x.startsWith(".") ? x : "." + x)))];
+  return (
+    <div style={{ marginTop: 10 }}>
+      <textarea rows={3} value={text} spellCheck={false} className="mono" aria-label="File extensions"
+        onChange={(e) => { setText(e.target.value); onChange(parse(e.target.value)); }} />
+      <div className="hint">{value.length} extensions, e.g. <code>.java .py .ts</code>. An audit whose repository has none of them stops right after cloning.</div>
     </div>
   );
 }

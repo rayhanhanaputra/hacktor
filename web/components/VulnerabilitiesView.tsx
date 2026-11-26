@@ -19,7 +19,7 @@ export default function VulnerabilitiesView() {
       </div>
       <div className="stats">
         <Stat k="Total" v={s?.total} s="screened in" />
-        <Stat k="Reproduced" v={s?.reproduced} s="sanitizer-confirmed" dot="var(--sev-critical)" />
+        <Stat k="Reproduced" v={s?.reproduced} s="crash-confirmed in sandbox" dot="var(--sev-critical)" />
         <Stat k="Patch available" v={s?.patched} s="verified against PoC" dot="var(--good)" />
         <Stat k="No patch yet" v={s?.unpatched} s="reproduced, unfixed" />
         <Stat k="In triage" v={s?.triage} s="awaiting PoC / manual" dot="var(--sev-medium)" />

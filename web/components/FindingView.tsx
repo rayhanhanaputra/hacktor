@@ -192,7 +192,7 @@ function SolutionTab({ f }: { f: Finding }) {
 
 function PocTab({ f }: { f: Finding }) {
   if (!f.validation_log?.length)
-    return <p className="muted">{f.status === "kept_static" ? "Not sanitizer-detectable (logic or permission bug). Validate manually." : "No validation attempts yet."}</p>;
+    return <p className="muted">{f.status === "kept_static" ? "Not demonstrable as a crash (injection, deserialisation, logic or permission bug). Validate manually." : "No validation attempts yet."}</p>;
   return (
     <>
       {f.poc && (
@@ -238,7 +238,7 @@ function Timeline({ f }: { f: Finding }) {
   const steps: { t: string; d: string; st: "done" | "fail" | "" }[] = [
     { t: "Discovered", d: `${f.found_by} analyst · ${ago(f.created_at)}`, st: "done" },
     { t: "Screened", d: !screened ? "pending" : f.status === "screened_out" ? `dropped by ${f.screened_by ?? "screener"}` : `kept by ${f.screened_by ?? "screener"}`, st: screened ? (f.status === "screened_out" ? "fail" : "done") : "" },
-    { t: "Sandbox validation", d: f.status === "kept_static" ? "manual validation needed" : validated ? (reproduced ? "sanitizer confirmed" : "not reproduced") : "pending", st: validated ? (reproduced ? "done" : "fail") : "" },
+    { t: "Sandbox validation", d: f.status === "kept_static" ? "manual validation needed" : validated ? (reproduced ? "crash confirmed" : "not reproduced") : "pending", st: validated ? (reproduced ? "done" : "fail") : "" },
     { t: "Exploitability triage", d: f.triage ? `${f.triage.exploitability} · ${f.triage.impact_class}` : reproduced ? "pending" : "n/a", st: f.triage ? "done" : "" },
     { t: "Patch", d: f.patch_status === "verified" ? "verified against PoC + reviewed" : f.patch_status === "failed" ? "rejected, needs rework" : "not yet", st: f.patch_status === "verified" ? "done" : f.patch_status === "failed" ? "fail" : "" },
     { t: "Revalidated on latest", d: f.revalidation?.state === "done" ? `${(f.revalidation.result ?? "").replaceAll("_", " ")} · ${ago(f.revalidation.at)}` : f.revalidation?.state === "running" ? "running…" : "not yet", st: f.revalidation?.state === "done" ? (f.revalidation.result === "still_reproduces" ? "done" : "fail") : "" },

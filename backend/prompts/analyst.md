@@ -17,10 +17,18 @@ Scout's reason: {{reason}}
    exact value or object the operation uses and compare it with what the guard actually checked,
    including decoding, length/units conversions, error paths, and state transitions; verify the
    check happens **before** the first sensitive effect.
-3. **Hunt** for out-of-bounds read/write, integer overflow/underflow feeding sizes or indices,
-   use-after-free / double free (refcounts, error paths, concurrent paths, teardown races),
-   uninitialised memory reaching the attacker, type confusion, missing or wrong permission /
-   bounds checks, TOCTOU, and logic flaws in security checks.
+3. **Hunt** for the bug classes that matter in this file's language:
+   - memory-unsafe code (C/C++/ObjC, `unsafe` Rust, cgo): out-of-bounds read/write, integer
+     overflow/underflow feeding sizes or indices, use-after-free / double free (refcounts, error
+     paths, concurrent paths, teardown races), uninitialised memory, type confusion;
+   - every language: injection (SQL/NoSQL, OS command, LDAP, XPath, template/SSTI, expression
+     language, log), unsafe deserialisation (Java `readObject`, `pickle`, YAML, PHP `unserialize`,
+     .NET formatters), path traversal / zip-slip, SSRF, XXE, open redirect, XSS where output is
+     rendered, prototype pollution, unsafe reflection / dynamic code loading, ReDoS and other
+     algorithmic or resource-exhaustion DoS, crashes on attacker input (uncaught exceptions,
+     panics, stack overflow) that take a service down, auth / authorisation bypass, missing or
+     wrong permission checks, weak crypto or randomness used for secrets, TOCTOU, and logic
+     flaws in security checks.
 4. **Check siblings.** Look at sibling functions and other implementations that share the same
    control; differences between them are where bugs live. Keep going after the first finding.
 5. **Try to defeat each candidate** before reporting it: look for the check that makes it
@@ -33,7 +41,8 @@ Scout's reason: {{reason}}
 - `violated_invariant`: the property the code relies on that the attacker breaks.
 - `source` → `control` → `sink`: attacker input, the guard that should stop it (or its absence),
   and the dangerous operation.
-- `impact`: what the attacker concretely gains (memory corruption, info leak, privilege, DoS).
+- `impact`: what the attacker concretely gains (memory corruption, code/command execution,
+  data read/write, info leak, privilege, auth bypass, DoS).
 - `attacker_input`: concretely what the attacker sends or does. `preconditions`: config,
   privileges, races, setup.
 - `confidence`: high = complete source→sink path traced with no unresolved counterevidence;

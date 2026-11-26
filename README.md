@@ -8,8 +8,9 @@ The pipeline follows OpenAI's Linux-kernel research
 ([“A thousand fewer paths to root”](https://openai.com/index/a-thousand-fewer-paths-to-root/)),
 with the analyst methodology of the open-source
 [Codex Security plugin](https://github.com/openai/plugins/tree/main/plugins/codex-security).
-It is generalised to any C/C++/Rust/Go project and runs on two engines: **Claude Code**
-(`claude -p`) and **Codex** (`codex exec`).
+It is generalised to projects in any mainstream language (C/C++, Rust, Go, Java/Kotlin, Python,
+JavaScript/TypeScript, PHP, Ruby, C#, ...) and runs on two engines: **Claude Code**
+(`claude -p`) and **Codex** (`codex exec`), plus an optional OpenAI-compatible gateway.
 
 ```
 GitHub URL
@@ -39,7 +40,7 @@ GitHub URL
 | 2,308 candidates **after dedup** | Run-wide dedup across both engines and all target files before screening |
 | Validate only low-privilege-reachable, no-capability bugs that show memory corruption | Privilege gate (configurable) + `sanitizer_detectable` screen; others go to manual review |
 | Triage agent writes a PoC, runs it in an isolated VM with **KASAN**, reads program output and console, iterates | `validate` stage: PoC → sandbox → feedback loop. Kernel trees: x86_64 defconfig + KASAN kernel built from the audited commit, PoC booted in QEMU as uid 1000, serial console parsed |
-| “Validate the path, not just the result”; independent check that the exploit used its assigned bug | A run counts only if the sanitizer/KASAN report names the **analyst's** function in its top frames; a crash elsewhere is rejected |
+| “Validate the path, not just the result”; independent check that the exploit used its assigned bug | A run counts only if the crash report (sanitizer/KASAN; for other languages a runtime panic or uncaught exception) names the **analyst's** function in its top frames; a crash elsewhere is rejected |
 | Give-up conditions | Attempts and wall-clock limit per finding, per-call budget, run budget |
 | Screening agent after reproduction: leaks vs. memory corruption, drop no-exploitation-path | `triage` stage: impact class, exploitability, primitive, mitigations, final CVSS. **No weaponised exploits** (see below) |
 | Variant analysis → 948 **distinct patches** | Dedup by crash signature, then merge findings fixed by the same patch |
@@ -209,5 +210,8 @@ volumes are kept as a cache; delete them from Settings → Storage when disk run
 
 - Userspace PoCs are harnesses around the real source. For full-engine browser bugs, the
   project's own ASan build is a better target (not automated yet).
-- Logic and permission bugs (`kept_static`) are not sanitizer-detectable and go to human review.
+- Bugs whose harm is not a crash (injection, deserialisation, path traversal, SSRF, logic and
+  permission bugs; `kept_static`) are not validated in the sandbox and go to human review.
+- Managed-language PoCs run without network, so third-party dependencies (Maven, pip, npm,
+  NuGet) are unavailable; harnesses compile the real files and stub what is missing.
 - The kernel validator targets x86_64.

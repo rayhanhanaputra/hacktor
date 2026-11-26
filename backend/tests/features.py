@@ -399,4 +399,32 @@ res = api.delete_runs(api.DeleteRuns(ids=[srch[0], srch[1], busy, 999999]))
 ok(res == {"deleted": [srch[0], srch[1]], "skipped": [busy]}, f"bulk delete skips running audits ({res})")
 ok(db.row("SELECT COUNT(*) n FROM findings WHERE run_id IN (?,?)", (srch[0], srch[1]))["n"] == 0, "bulk delete removes findings")
 
+# ---------------------------------------------------------------- every language in scope
+from hacktor import repo as repomod, sandbox  # noqa: E402
+from hacktor.config import LEGACY_EXTENSIONS  # noqa: E402
+ok(".java" in RunConfig.model_validate({"extensions": LEGACY_EXTENSIONS}).extensions,
+   "old C/C++-only extension default migrates to every language (re-runs of old audits too)")
+jrepo = WORK_DIR / "java-repo"
+for rel, body in {"core/src/main/java/com/x/Parser.java": "class Parser {}\n", "core/src/test/java/com/x/ParserTest.java": "x",
+                  "web/app.py": "x", "web/node_modules/dep/index.js": "x", "README.md": "x"}.items():
+    (jrepo / rel).parent.mkdir(parents=True, exist_ok=True)
+    (jrepo / rel).write_text(body)
+scoped = sorted(str(p.relative_to(jrepo)) for p in repomod.source_files(jrepo, RunConfig()))
+ok(scoped == ["core/src/main/java/com/x/Parser.java", "web/app.py"], f"Java/Python sources in scope, tests and node_modules out ({scoped})")
+ok(repomod.profile(jrepo, repomod.source_files(jrepo, RunConfig()))["languages"] == {"Java": 1, "Python": 1}, "profile names languages")
+R = "build ok\n[[RUN]]\n"
+jv = sandbox.detect(R + 'Exception in thread "main" java.lang.ArrayIndexOutOfBoundsException: Index 5\n\tat com.x.Parser.parseHeader(Parser.java:88)\n\tat Poc.main(Poc.java:5)\n')
+ok(jv[0].startswith("uncaught JVM java.lang.ArrayIndexOutOfBoundsException") and sandbox.matches(jv[1], [], "Parser.java", "Parser.parseHeader"),
+   "uncaught Java exception in the reported method reproduces")
+ok(not sandbox.matches(sandbox.detect(R + 'Exception in thread "main" java.lang.IllegalStateException\n\tat Poc.main(Poc.java:5)\n')[1], [], "Parser.java", "parseHeader"),
+   "an exception thrown by the harness itself does not count")
+py = sandbox.detect(R + 'Traceback (most recent call last):\n  File "/poc/poc.py", line 3, in <module>\n    f()\n  File "/src/codec.py", line 42, in parse_chunk\n    x[n]\nIndexError: index out of range\n')
+ok(py[0] == "uncaught Python IndexError: index out of range" and py[1][0].startswith("parse_chunk"), "Python traceback parsed innermost-first")
+go = sandbox.detect(R + "panic: runtime error: index out of range [5] with length 4\n\ngoroutine 1 [running]:\ngithub.com/x/y.decode(...)\n\t/src/y/f.go:77 +0x1d\nmain.main()\n\t/poc/main.go:9 +0x25\n")
+ok(go[0].startswith("panic:") and sandbox.matches(go[1], [], "f.go", "decode"), "Go panic is a crash report (not mistaken for UBSan)")
+ok(sandbox.detect(R + "/src/a.c:10:5: runtime error: signed integer overflow\n")[0].startswith("/src/a.c:10:5: runtime error"), "UBSan still detected")
+ok(sandbox.detect('Poc.java:3: error\nException in thread "main" java.lang.X\n\tat a.b(C.java:1)\n[[RUN]]\nok\n')[0] is None,
+   "exceptions in build output are not a reproduction")
+ok(sandbox.signature(jv[0], jv[1]).startswith("ArrayIndexOutOfBoundsException|"), "dedup key uses the exception type")
+
 sys.exit(1 if FAILED else 0)

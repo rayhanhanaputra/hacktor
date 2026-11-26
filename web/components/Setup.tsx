@@ -66,7 +66,7 @@ export default function Setup({ compact = false, hasAudits = true }: { compact?:
       d: h.docker.ok ? `Running (server ${h.docker.info}).` : <>Needed to run PoCs in isolation. Install one, e.g. <code>brew install --cask orbstack</code>, then start it.</>,
     },
     {
-      ok: h.docker.image_built, t: "Sandbox image (sanitizer harness)",
+      ok: h.docker.image_built, t: "Sandbox image (PoC harness)",
       d: h.docker.image_built ? <>Image <code>{h.docker.image}</code> is ready.</> : (
         <><div>Clang + ASan/UBSan toolchain for PoCs against userspace code. One-time build, a few minutes.</div>
           <BuildButton kind="harness" h={h} onDone={refresh} label="Build sandbox image" /></>

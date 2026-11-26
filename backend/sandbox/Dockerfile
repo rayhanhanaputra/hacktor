@@ -8,10 +8,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 python3-pip git ca-certificates file xxd \
         rustc cargo golang-go \
         zlib1g-dev libssl-dev libxml2-dev libpng-dev libjpeg-dev libfreetype-dev \
+        openjdk-21-jdk-headless nodejs npm php-cli ruby dotnet-sdk-8.0 \
+    && npm install -g typescript@5 \
+    && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
 
 RUN id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 poc
 ENV HOME=/tmp CC=clang CXX=clang++ \
-    GOCACHE=/tmp/go-cache CARGO_HOME=/tmp/cargo GOFLAGS=-mod=mod
+    GOCACHE=/tmp/go-cache CARGO_HOME=/tmp/cargo GOFLAGS=-mod=mod \
+    DOTNET_CLI_HOME=/tmp NUGET_PACKAGES=/tmp/nuget DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 USER 1000
 WORKDIR /poc

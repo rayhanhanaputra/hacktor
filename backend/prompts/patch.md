@@ -7,7 +7,7 @@ Write a minimal, upstream-quality fix for the reproduced vulnerability below.
 {{finding}}
 ```
 
-## Sanitizer report (tail)
+## Crash report (tail: sanitizer, panic or uncaught exception)
 ```
 {{sanitizer}}
 ```
