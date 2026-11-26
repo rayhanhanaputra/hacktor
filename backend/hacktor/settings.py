@@ -14,6 +14,11 @@ from . import db
 from .config import RunConfig
 
 
+class GatewaySettings(BaseModel):
+    base_url: str = Field("", pattern=r"^(https?://[^\s/?#]+(?::\d+)?(?:/[^\s?#]*)?)?$", max_length=500)
+    model: str = Field("", pattern=r"^([A-Za-z0-9][A-Za-z0-9._:/-]{0,119})?$")
+
+
 class NotifySettings(BaseModel):
     webhook_url: str = Field("", pattern=r"^(https?://\S{1,500})?$",
                              description="POSTs JSON {text, content, event, data}; works with Slack and Discord webhooks.")
@@ -30,6 +35,7 @@ class AppSettings(BaseModel):
     max_parallel_runs: int = Field(1, ge=1, le=8, description="Audits that may run at the same time; the rest queue.")
     defaults: RunConfig = Field(default_factory=RunConfig)
     notify: NotifySettings = Field(default_factory=NotifySettings)
+    gateway: GatewaySettings = Field(default_factory=GatewaySettings)
 
 
 def _ensure_table() -> None:
@@ -37,6 +43,18 @@ def _ensure_table() -> None:
 
 
 def load() -> AppSettings:
+    return _migrate(_load())
+
+
+def _migrate(s: AppSettings) -> AppSettings:
+    """The old "use the gateway for validation" switch is now the gateway engine on the PoC stage."""
+    d = s.defaults
+    if d.validate_gateway:
+        s.defaults = d.model_copy(update={"routing": d.resolved_routing(), "validate_gateway": False, "gateway_model": None})
+    return s
+
+
+def _load() -> AppSettings:
     _ensure_table()
     r = db.row("SELECT v FROM settings WHERE k='app'")
     if not r:
@@ -52,7 +70,7 @@ def load() -> AppSettings:
     except json.JSONDecodeError:
         return AppSettings()
     out = AppSettings()
-    for k in ("max_parallel_runs", "notify"):
+    for k in ("max_parallel_runs", "notify", "gateway"):
         try:
             out = out.model_copy(update={k: getattr(AppSettings.model_validate({k: stored[k]}), k)})
         except Exception:
@@ -76,6 +94,20 @@ def save(s: AppSettings) -> AppSettings:
     db.execute("INSERT INTO settings(k, v) VALUES ('app', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                (s.model_dump_json(),))
     return s
+
+
+def gateway_key() -> str:
+    _ensure_table()
+    r = db.row("SELECT v FROM settings WHERE k='gateway_key'")
+    return r["v"] if r else ""
+
+
+def save_gateway_key(key: str) -> None:
+    _ensure_table()
+    if key:
+        db.execute("INSERT INTO settings(k,v) VALUES ('gateway_key', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key,))
+    else:
+        db.execute("DELETE FROM settings WHERE k='gateway_key'")
 
 
 def deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:

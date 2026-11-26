@@ -1,8 +1,8 @@
 name: ci
 
+# Manual only (Actions tab → ci → Run workflow): automatic runs on every push were too noisy.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

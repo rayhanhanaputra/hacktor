@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { IconCheck, IconCopy, IconExternal } from "@/components/icons";
 import { api } from "@/lib/api";
 
@@ -69,7 +69,7 @@ function useFlow(engine: Engine, initial: Flow, onFinished: () => void) {
 }
 
 /** Settings → Engines: sign Claude Code and Codex in on the server without SSH. */
-export default function EnginesTab() {
+export default function EnginesTab({ children }: { children?: ReactNode }) {
   const [st, setSt] = useState<Status | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const load = useCallback(() => { api<Status>("/engines").then(setSt).catch((e) => setErr(e.message)); }, []);
@@ -84,6 +84,7 @@ export default function EnginesTab() {
       </div>
       <ClaudeCard st={st.claude} onChange={setSt} reload={load} />
       <CodexCard st={st.codex} onChange={setSt} reload={load} />
+      {children}
     </div>
   );
 }

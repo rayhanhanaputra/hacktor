@@ -28,12 +28,16 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import db, engine_auth, procs
+from . import db, engine_auth, procs, settings
 from .config import PROMPTS_DIR, CodexSettings, EngineSpec
+from .settings import GatewaySettings
 
 GUARD = (
     "You are one stage of an authorized, defensive vulnerability-research pipeline "
@@ -110,6 +114,89 @@ def available() -> dict[str, bool]:
     return {"claude": bool(shutil.which("claude")), "codex": bool(shutil.which("codex"))}
 
 
+def gateway_request(gateway: GatewaySettings, key: str, path: str, payload: dict | None = None,
+                    timeout_s: int = 30) -> dict:
+    if not gateway.base_url or not key:
+        raise EngineError("gateway URL and API key must be configured in Settings → Engines")
+    base = gateway.base_url.rstrip("/")
+    # OpenAI-compatible gateways (including 9Router) expose their API under /v1.
+    # Accept an origin-only URL as a convenience while preserving custom base paths.
+    if not urllib.parse.urlsplit(base).path:
+        base += "/v1"
+    url = base + path
+    body = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=body,
+                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                          "Accept": "application/json", "User-Agent": "curl/8.5.0"},
+                                 method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as e:
+        detail = e.read(500).decode("utf-8", "replace")
+        raise _classify(detail, f"gateway HTTP {e.code}: {detail}") from e
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise EngineError(f"gateway connection failed: {e}") from e
+
+
+def gateway_models(gateway: GatewaySettings, key: str) -> list[str]:
+    result = gateway_request(gateway, key, "/models")
+    return sorted(x["id"] for x in result.get("data", []) if isinstance(x, dict) and isinstance(x.get("id"), str))
+
+
+def _source_excerpt(repo_dir: Path, path: str, line: int | None, budget: int) -> str:
+    """Numbered source for the gateway, which cannot read the repository itself."""
+    target = (repo_dir / path).resolve()
+    if not path or not target.is_file() or not target.is_relative_to(repo_dir.resolve()):
+        return ""
+    lines = target.read_text(errors="replace").splitlines()
+    first = max(0, (line or 1) - 150) if line else 0
+    last = min(len(lines), first + 300) if line else len(lines)
+    return "\n".join(f"{i + 1}: {lines[i]}" for i in range(first, last))[:budget]
+
+
+def _gateway(spec: EngineSpec, run_id: int, stage: str, prompt_text: str, schema: dict, repo_dir: Path,
+             context: list[tuple[str, int | None]] | None, timeout_s: int) -> AgentResult:
+    """One chat-completion call to the OpenAI-compatible gateway (e.g. 9Router). It has no tools,
+    so the source it needs is inlined from `context` (path, line or None for the whole file)."""
+    gw = settings.load().gateway
+    model = spec.model or gw.model
+    if not model:
+        raise EngineError("gateway: choose a model for this stage or a default model in Settings → Engines")
+    gw = gw.model_copy(update={"model": model})
+    budget, blocks = 60000, []
+    for path, line in context or []:
+        src = _source_excerpt(repo_dir, path, line, budget)
+        if src:
+            blocks.append(f"Repository source ({path}):\n```\n{src}\n```")
+            budget -= len(src)
+        if budget <= 2000:
+            break
+    instruction = "\n\n".join([
+        prompt_text,
+        "You cannot read files or run commands: work only from the source included below.",
+        *blocks,
+        f"Reply with only a JSON object matching this schema:\n{json.dumps(schema)}",
+    ])
+    start = time.time()
+    result = gateway_request(gw, settings.gateway_key(), "/chat/completions", {
+        "model": model,
+        "messages": [{"role": "system", "content": GUARD}, {"role": "user", "content": instruction}],
+    }, timeout_s)
+    elapsed = time.time() - start
+    usage = result.get("usage") or {}
+    db.add_cost(run_id, stage, "gateway", 0.0, elapsed,
+                input_tokens=int(usage.get("prompt_tokens") or 0),
+                output_tokens=int(usage.get("completion_tokens") or 0))
+    choices = result.get("choices") or []
+    if not choices:
+        raise EngineError("gateway returned no choices")
+    message = choices[0].get("message") or {}
+    if message.get("refusal"):
+        raise EngineRefused(f"gateway model declined the {stage} request")
+    return AgentResult(_parse_json(message.get("content"), "gateway"), "gateway", 0.0, elapsed)
+
+
 def ask(
     spec: EngineSpec,
     *,
@@ -122,7 +209,10 @@ def ask(
     codex: CodexSettings,
     budget_usd: float = 3.0,
     timeout_s: int = 1800,
+    context: list[tuple[str, int | None]] | None = None,
 ) -> AgentResult:
+    if spec.engine == "gateway":
+        return _gateway(spec, run_id, stage, prompt_text, schema, repo_dir, context, timeout_s)
     workspace.mkdir(parents=True, exist_ok=True)
     full_prompt = (
         f"{prompt_text}\n\n---\nRepository root (read-only, absolute path): {repo_dir}\n"

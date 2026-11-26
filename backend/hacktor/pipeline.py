@@ -73,7 +73,7 @@ class Ctx:
         db.event(self.run_id, stage, msg, level)
 
     def ask(self, stage: str, spec: EngineSpec, prompt_text: str, schema: dict, tag: str,
-            fallback: bool = True) -> engines.AgentResult:
+            fallback: bool = True, context: list[tuple[str, int | None]] | None = None) -> engines.AgentResult:
         """Run one agent call. If the engine is blocked for account/policy reasons
         (e.g. Codex Daybreak needs hardware-key auth), re-route to the other engine
         for the rest of the run instead of failing every call, unless fallback=False
@@ -84,7 +84,7 @@ class Ctx:
                 raise engines.EngineBlocked(self.blocked[spec.engine])
             spec = self._fallback(spec)
         try:
-            return self._ask(stage, spec, prompt_text, schema, tag)
+            return self._ask(stage, spec, prompt_text, schema, tag, context)
         except engines.EngineBlocked as e:
             with self._lock:
                 first = spec.engine not in self.blocked
@@ -97,15 +97,15 @@ class Ctx:
                 db.update("runs", self.run_id, error=(msg if msg.startswith(spec.engine) else f"{spec.engine} blocked: {msg}")[:300])
             if not fallback:
                 raise
-            return self._ask(stage, self._fallback(spec), prompt_text, schema, tag)
+            return self._ask(stage, self._fallback(spec), prompt_text, schema, tag, context)
 
     def _fallback(self, spec: EngineSpec) -> EngineSpec:
-        other = "claude" if spec.engine == "codex" else "codex"
-        if other in self.blocked:
+        other = next((e for e in ("codex", "claude") if e != spec.engine and e not in self.blocked), None)
+        if other is None:
             raise engines.EngineError("all engines blocked: " + "; ".join(self.blocked.values()))
         return EngineSpec(engine=other)  # type: ignore[arg-type]
 
-    def _ask(self, stage, spec, prompt_text, schema, tag) -> engines.AgentResult:
+    def _ask(self, stage, spec, prompt_text, schema, tag, context=None) -> engines.AgentResult:
         """One engine call, retried with backoff on transient errors (network, 5xx, overloaded,
         rate limits). Policy blocks and timeouts are not retried."""
         tries = self.cfg.agent_retries
@@ -114,7 +114,7 @@ class Ctx:
                 return engines.ask(
                     spec, run_id=self.run_id, stage=stage, prompt_text=prompt_text, schema=schema,
                     repo_dir=self.repo, workspace=self.work / "agents" / stage / tag, codex=self.cfg.codex,
-                    budget_usd=self.cfg.per_call_budget_usd, timeout_s=self.cfg.agent_timeout_s,
+                    budget_usd=self.cfg.per_call_budget_usd, timeout_s=self.cfg.agent_timeout_s, context=context,
                 )
             except (engines.EngineBlocked, engines.EngineTimeout, engines.EngineRefused):
                 raise
@@ -321,7 +321,7 @@ def stage_analyst(ctx: Ctx) -> None:
         if not live:
             raise engines.EngineError("every analyst engine is blocked: " + "; ".join(ctx.blocked.values()))
         with ThreadPoolExecutor(max_workers=len(live)) as ex:
-            futs = {ex.submit(ctx.ask, "analyst", s, p, schemas.ANALYST, f"t{t['id']}-{s.engine}", False): s
+            futs = {ex.submit(ctx.ask, "analyst", s, p, schemas.ANALYST, f"t{t['id']}-{s.engine}", False, [(t["path"], None)]): s
                     for s in live}
             for f in as_completed(futs):
                 s = futs[f]
@@ -392,7 +392,7 @@ def stage_screen(ctx: Ctx) -> None:
         fb = [x for x in feedback if x["file"] == f["file"]][:10]
         p = engines.prompt("screen", finding=_finding_brief(f),
                            feedback=json.dumps(fb, indent=1) if fb else "none for this file")
-        res = ctx.ask("screen", spec, p, schemas.SCREEN, f"f{f['id']}")
+        res = ctx.ask("screen", spec, p, schemas.SCREEN, f"f{f['id']}", context=_ctx_of(f))
         d = res.data
         if res.engine != spec.engine:
             spec = EngineSpec(engine=res.engine)  # type: ignore[arg-type]
@@ -405,6 +405,11 @@ def stage_screen(ctx: Ctx) -> None:
     ctx.pmap("screen", one, cands)
     counts = db.rows("SELECT status, COUNT(*) n FROM findings WHERE run_id=? GROUP BY status", (ctx.run_id,))
     ctx.log("screen", "after screening: " + ", ".join(f"{c['status']}={c['n']}" for c in counts))
+
+
+def _ctx_of(f: dict) -> list[tuple[str, int | None]]:
+    """Source the gateway engine gets inlined (CLI agents read the repo themselves)."""
+    return [(f.get("file") or "", int(f.get("line") or 1))]
 
 
 def _finding_brief(f: dict) -> dict:
@@ -508,7 +513,7 @@ def _validate_one(ctx: Ctx, f: dict, prof: dict) -> None:
                               for a in attempts], indent=1)
         p = engines.prompt(prompt_name, finding=_finding_brief(f), profile=prof, attempts=history or "[]")
         try:
-            d = ctx.ask("validate", ctx.routing.validate, p, schemas.POC, f"f{f['id']}-a{n}").data
+            d = ctx.ask("validate", ctx.routing.validate, p, schemas.POC, f"f{f['id']}-a{n}", context=_ctx_of(f)).data
         except engines.EngineRefused as e:
             attempts.append({"attempt": n, "verdict": f"engine declined to write a PoC: {str(e)[:300]}"})
             db.update("findings", f["id"], status="kept_static", validation_log=attempts)
@@ -589,7 +594,7 @@ def stage_triage(ctx: Ctx) -> None:
         p = engines.prompt("triage", finding=_finding_brief(f), mode=f.get("validation_mode") or ctx.mode,
                            report=(f["sanitizer_report"] or "")[-8000:],
                            poc=json.dumps({k: poc.get(k) for k in ("build_cmd", "run_cmd", "kernel_config", "files")})[:12000])
-        res = ctx.ask("triage", spec, p, schemas.TRIAGE, f"f{f['id']}")
+        res = ctx.ask("triage", spec, p, schemas.TRIAGE, f"f{f['id']}", context=_ctx_of(f))
         d = {**res.data, "by": res.engine}
         db.update("findings", f["id"], triage=d, severity=d["severity"], cvss=d["cvss_score"], cvss_vector=d["cvss_vector"])
 
@@ -691,7 +696,7 @@ def _patch_tree(repo: Path, tree: Path, touched: list[str]) -> tuple[dict[str, P
 def _patch_one(ctx: Ctx, f: dict) -> None:
     poc = json.loads(f["poc"])
     p = engines.prompt("patch", finding=_finding_brief(f), sanitizer=(f["sanitizer_report"] or "")[-6000:])
-    d = ctx.ask("patch", ctx.routing.patch, p, schemas.PATCH, f"f{f['id']}").data
+    d = ctx.ask("patch", ctx.routing.patch, p, schemas.PATCH, f"f{f['id']}", context=_ctx_of(f)).data
     diff = d["diff"]
     db.update("findings", f["id"], patch_diff=diff, patch_explanation=d["explanation"])
     mode = poc.get("mode") or "harness"
@@ -749,7 +754,7 @@ def _patch_one(ctx: Ctx, f: dict) -> None:
         rv_spec = cross_of(ctx.routing.patch.engine, ctx.routing.analyst) if rv_route == "cross" else rv_route
         try:
             rv = ctx.ask("patch_review", rv_spec, engines.prompt("patch_review", finding=_finding_brief(f), diff=diff),
-                         schemas.PATCH_REVIEW, f"f{f['id']}")
+                         schemas.PATCH_REVIEW, f"f{f['id']}", context=_ctx_of(f))
             review["review"] = {**rv.data, "by": rv.engine}
         except (Cancelled, BudgetExceeded):
             raise

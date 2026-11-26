@@ -99,3 +99,30 @@ export function ExploitTag({ e }: { e: string | null | undefined }) {
   const v = EXPLOIT[e] ?? { l: e, t: "" };
   return <span className={`tag ${v.t}`}>{v.l}</span>;
 }
+
+/** "1–25 of 120" + page size + prev/next. `page` is 1-based. */
+export function Pager({ page, pageSize, total, onPage, onPageSize }: {
+  page: number; pageSize: number; total: number; onPage: (p: number) => void; onPageSize: (n: number) => void;
+}) {
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const from = total ? (page - 1) * pageSize + 1 : 0;
+  const to = Math.min(total, page * pageSize);
+  return (
+    <div className="pager">
+      <span className="sub">{from}–{to} of {total}</span>
+      <label className="sub row" style={{ gap: 6 }}>
+        Rows
+        <select value={pageSize} onChange={(e) => onPageSize(+e.target.value)} style={{ width: "auto", padding: "4px 8px" }} aria-label="Rows per page">
+          {[10, 25, 50, 100].map((n) => <option key={n} value={n}>{n}</option>)}
+        </select>
+      </label>
+      <div className="row" style={{ gap: 6, marginLeft: "auto" }}>
+        <button className="btn sm" disabled={page <= 1} onClick={() => onPage(1)} aria-label="First page">«</button>
+        <button className="btn sm" disabled={page <= 1} onClick={() => onPage(page - 1)}>Prev</button>
+        <span className="sub mono">{page} / {pages}</span>
+        <button className="btn sm" disabled={page >= pages} onClick={() => onPage(page + 1)}>Next</button>
+        <button className="btn sm" disabled={page >= pages} onClick={() => onPage(pages)} aria-label="Last page">»</button>
+      </div>
+    </div>
+  );
+}

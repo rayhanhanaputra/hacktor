@@ -9,14 +9,14 @@ import subprocess
 import threading
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import auth, db, engine_auth, engines, kernel, notify, pipeline, report, sandbox, scheduler, settings
-from .config import BACKEND_DIR, DB_PATH, PRESETS, REPOS_DIR, WORK_DIR
+from .config import BACKEND_DIR, DB_PATH, PRESETS, REPOS_DIR, WORK_DIR, EngineSpec
 from .repo import parse_github_url
 
 
@@ -280,6 +280,37 @@ def put_settings(body: settings.AppSettings) -> dict:
     return settings.save(body).model_dump()
 
 
+class GatewayKey(BaseModel):
+    key: str
+
+
+@app.get("/api/engines/gateway")
+def gateway_status() -> dict:
+    return {"key_saved": bool(settings.gateway_key())}
+
+
+@app.put("/api/engines/gateway/key")
+def put_gateway_key(body: GatewayKey) -> dict:
+    if not body.key.strip():
+        raise HTTPException(400, "API key is empty")
+    settings.save_gateway_key(body.key.strip())
+    return {"key_saved": True}
+
+
+@app.delete("/api/engines/gateway/key")
+def delete_gateway_key() -> dict:
+    settings.save_gateway_key("")
+    return {"key_saved": False}
+
+
+@app.get("/api/engines/gateway/models")
+def get_gateway_models() -> dict:
+    try:
+        return {"models": engines.gateway_models(settings.load().gateway, settings.gateway_key())}
+    except engines.EngineError as e:
+        raise HTTPException(400, str(e)) from e
+
+
 # ====================================================================== runs
 class NewRun(BaseModel):
     repo_url: str
@@ -291,6 +322,16 @@ def _enqueue(repo_url: str, overrides: dict[str, Any]) -> int:
         parse_github_url(repo_url.strip())
         cfg = settings.run_config(overrides)
         cfg.resolved_routing()
+        if cfg.uses_gateway():
+            gateway = settings.load().gateway
+            if not gateway.base_url or not settings.gateway_key():
+                raise ValueError("a stage uses the gateway engine: set its URL and API key in Settings → Engines")
+            r = cfg.resolved_routing()
+            specs = [r.scout, *r.analyst, r.validate, r.patch, r.screen, r.patch_review, r.triage]
+            if not gateway.model and any(isinstance(s, EngineSpec) and s.engine == "gateway" and not s.model for s in specs):
+                raise ValueError("a gateway stage has no model: pick one for that stage or a default model in Settings → Engines")
+            if cfg.validate_gateway:
+                cfg.gateway_model = cfg.gateway_model or gateway.model
     except ValueError as e:
         raise HTTPException(400, str(e))
     return db.execute("INSERT INTO runs(repo_url, status, config, created_at) VALUES (?,?,?,?)",
@@ -302,17 +343,45 @@ def create_run(body: NewRun) -> dict:
     return {"id": _enqueue(body.repo_url, body.overrides)}
 
 
+RUN_STATUS = {"active": ("queued", "running"), "done": ("done",), "failed": ("failed",), "cancelled": ("cancelled",)}
+
+
+def _like(q: str) -> str:
+    return "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _run_summary(r: dict) -> dict:
+    r["preset"] = json.loads(r.pop("config")).get("preset")
+    r["cost_usd"] = db.run_cost(r["id"])
+    r["reproduced"] = db.row("SELECT COUNT(*) n FROM findings WHERE run_id=? AND status='reproduced'", (r["id"],))["n"]
+    r["findings"] = db.row("SELECT COUNT(*) n FROM findings WHERE run_id=? AND status NOT IN ('candidate','screened_out')",
+                           (r["id"],))["n"]
+    return r
+
+
 @app.get("/api/runs")
-def list_runs() -> list[dict]:
-    runs = db.rows("SELECT id, repo_url, commit_sha, status, stage, error, created_at, finished_at, config "
-                   "FROM runs ORDER BY id DESC LIMIT 500")
-    for r in runs:
-        r["preset"] = json.loads(r.pop("config")).get("preset")
-        r["cost_usd"] = db.run_cost(r["id"])
-        r["reproduced"] = db.row("SELECT COUNT(*) n FROM findings WHERE run_id=? AND status='reproduced'", (r["id"],))["n"]
-        r["findings"] = db.row("SELECT COUNT(*) n FROM findings WHERE run_id=? AND status NOT IN ('candidate','screened_out')",
-                               (r["id"],))["n"]
-    return runs
+def list_runs(q: str = "", status: str = "all", page: Annotated[int | None, Query(ge=1)] = None,
+              page_size: Annotated[int, Query(ge=1, le=200)] = 25) -> Any:
+    """Without `page`: the latest 500 audits (dashboard). With `page`: one page of the
+    filtered list plus totals, for the Audits page."""
+    cols = "SELECT id, repo_url, commit_sha, status, stage, error, created_at, finished_at, config FROM runs"
+    if page is None:
+        return [_run_summary(r) for r in db.rows(cols + " ORDER BY id DESC LIMIT 500")]
+    where, args = ["1=1"], []
+    if q.strip():
+        where.append("(repo_url LIKE ? ESCAPE '\\' OR commit_sha LIKE ? ESCAPE '\\' OR CAST(id AS TEXT)=?)")
+        args += [_like(q), _like(q), q.strip().lstrip("#")]
+    if status in RUN_STATUS:
+        where.append(f"status IN ({','.join('?' * len(RUN_STATUS[status]))})")
+        args += RUN_STATUS[status]
+    w = " WHERE " + " AND ".join(where)
+    total = db.row("SELECT COUNT(*) n FROM runs" + w, tuple(args))["n"]
+    items = db.rows(cols + w + " ORDER BY id DESC LIMIT ? OFFSET ?", (*args, page_size, (page - 1) * page_size))
+    counts = {k: db.row(f"SELECT COUNT(*) n FROM runs WHERE status IN ({','.join('?' * len(v))})", v)["n"]
+              for k, v in RUN_STATUS.items()}
+    counts["all"] = db.row("SELECT COUNT(*) n FROM runs")["n"]
+    return {"items": [_run_summary(r) for r in items], "total": total, "page": page, "page_size": page_size,
+            "counts": counts}
 
 
 @app.get("/api/runs/{rid}")
@@ -378,6 +447,15 @@ def rerun(rid: int) -> dict:
     return {"id": _enqueue(r["repo_url"], json.loads(r["config"]))}
 
 
+def _delete_run(rid: int) -> None:
+    for t in ("findings", "targets", "events", "costs"):
+        db.execute(f"DELETE FROM {t} WHERE run_id=?", (rid,))
+    db.execute("DELETE FROM runs WHERE id=?", (rid,))
+    shutil.rmtree(WORK_DIR / str(rid), ignore_errors=True)
+    for p in REPOS_DIR.glob(f"{rid}-*"):
+        shutil.rmtree(p, ignore_errors=True)
+
+
 @app.delete("/api/runs/{rid}")
 def delete_run(rid: int) -> dict:
     r = db.row("SELECT status FROM runs WHERE id=?", (rid,))
@@ -385,13 +463,28 @@ def delete_run(rid: int) -> dict:
         raise HTTPException(404)
     if r["status"] in ("running", "queued"):
         raise HTTPException(409, "cancel the audit before deleting it")
-    for t in ("findings", "targets", "events", "costs"):
-        db.execute(f"DELETE FROM {t} WHERE run_id=?", (rid,))
-    db.execute("DELETE FROM runs WHERE id=?", (rid,))
-    shutil.rmtree(WORK_DIR / str(rid), ignore_errors=True)
-    for p in REPOS_DIR.glob(f"{rid}-*"):
-        shutil.rmtree(p, ignore_errors=True)
+    _delete_run(rid)
     return {"deleted": True}
+
+
+class DeleteRuns(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=1000)
+
+
+@app.post("/api/runs/delete")
+def delete_runs(body: DeleteRuns) -> dict:
+    """Bulk delete. Running or queued audits are skipped, not cancelled."""
+    deleted, skipped = [], []
+    for rid in dict.fromkeys(body.ids):
+        r = db.row("SELECT status FROM runs WHERE id=?", (rid,))
+        if not r:
+            continue
+        if r["status"] in ("running", "queued"):
+            skipped.append(rid)
+            continue
+        _delete_run(rid)
+        deleted.append(rid)
+    return {"deleted": deleted, "skipped": skipped}
 
 
 @app.get("/api/runs/{rid}/events")
@@ -405,11 +498,57 @@ def run_findings(rid: int) -> list[dict]:
 
 
 # ====================================================================== findings
+FINDING_VIEWS = {
+    "open": "f.status NOT IN ('duplicate','not_reproduced')",
+    "reproduced": "f.status='reproduced'",
+    "review": "f.status IN ('reproduced','kept','kept_static') AND f.review_status='unreviewed'",
+    "all": "1=1",
+}
+# same order as sevOf() in the dashboard: CVSS band first, else the model's severity
+SEV_RANK_SQL = ("CASE WHEN f.cvss>0 THEN (CASE WHEN f.cvss>=9 THEN 0 WHEN f.cvss>=7 THEN 1 WHEN f.cvss>=4 THEN 2 ELSE 3 END) "
+                "WHEN f.severity='critical' THEN 0 WHEN f.severity='high' THEN 1 WHEN f.severity='medium' THEN 2 "
+                "WHEN f.severity='low' THEN 3 WHEN f.severity='info' THEN 4 ELSE 5 END")
+FINDINGS_BASE = " FROM findings f JOIN runs r ON r.id=f.run_id WHERE f.status NOT IN ('candidate','screened_out')"
+
+
 @app.get("/api/findings")
-def all_findings(limit: int = 1000) -> list[dict]:
-    """Cross-audit vulnerability list (screened-out candidates excluded)."""
-    return db.rows(f"SELECT {ROW_COLS} FROM findings f JOIN runs r ON r.id=f.run_id "
-                   "WHERE f.status NOT IN ('candidate','screened_out') ORDER BY f.created_at DESC LIMIT ?", (limit,))
+def all_findings(limit: Annotated[int, Query(ge=1, le=5000)] = 1000, page: Annotated[int | None, Query(ge=1)] = None,
+                 page_size: Annotated[int, Query(ge=1, le=200)] = 25, q: str = "", view: str = "open",
+                 min_cvss: float = 0, patched: bool = False, both: bool = False, sort: str = "risk",
+                 run_id: int | None = None) -> Any:
+    """Cross-audit vulnerability list (screened-out candidates excluded). Without `page`: the
+    latest `limit` rows. With `page`: one filtered, sorted page plus view counts and stats."""
+    if page is None:
+        return db.rows(f"SELECT {ROW_COLS}{FINDINGS_BASE} ORDER BY f.created_at DESC LIMIT ?", (limit,))
+    base, bargs = FINDINGS_BASE, []
+    if run_id is not None:
+        base += " AND f.run_id=?"
+        bargs.append(run_id)
+    where, args = [], []
+    if q.strip():
+        where.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in
+                                       ("f.title", "f.file", "f.function", "f.bug_class", "r.repo_url")) + ")")
+        args += [_like(q)] * 5
+    if min_cvss > 0:
+        where.append("COALESCE(f.cvss,0) >= ?")
+        args.append(min_cvss)
+    if patched:
+        where.append("f.patch_status='verified'")
+    if both:
+        where.append("f.found_by LIKE '%+%'")
+    filt = "".join(f" AND {w}" for w in where)
+    v = FINDING_VIEWS.get(view, FINDING_VIEWS["open"])
+    order = "f.created_at DESC" if sort == "recent" else f"{SEV_RANK_SQL}, COALESCE(f.cvss,0) DESC, f.id DESC"
+    sql = f"{base}{filt} AND {v}"
+    total = db.row("SELECT COUNT(*) n" + sql, (*bargs, *args))["n"]
+    items = db.rows(f"SELECT {ROW_COLS}{sql} ORDER BY {order} LIMIT ? OFFSET ?",
+                    (*bargs, *args, page_size, (page - 1) * page_size))
+    counts = {k: db.row(f"SELECT COUNT(*) n{base}{filt} AND {c}", (*bargs, *args))["n"] for k, c in FINDING_VIEWS.items()}
+    n = lambda c: db.row(f"SELECT COUNT(*) n{base} AND {c}", tuple(bargs))["n"]  # noqa: E731
+    stats = {"total": n("1=1"), "reproduced": n("f.status='reproduced'"), "patched": n("f.patch_status='verified'"),
+             "unpatched": n("f.status='reproduced' AND COALESCE(f.patch_status,'')<>'verified'"),
+             "triage": n("f.status IN ('kept','kept_static')"), "both": n("f.found_by LIKE '%+%'")}
+    return {"items": items, "total": total, "page": page, "page_size": page_size, "counts": counts, "stats": stats}
 
 
 @app.get("/api/stats")

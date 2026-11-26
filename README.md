@@ -150,6 +150,16 @@ The FastAPI backend always binds to `127.0.0.1:8000`; only the dashboard server 
   for Slack/Discord, or Telegram: audit finished, vulnerability reproduced), **Storage** (disk
   usage, delete old clones and kernel caches), account password.
 
+For 9Router or another OpenAI-compatible gateway, open **Settings → Engines**, save the
+base URL (for example `https://9router.com/v1`), save its API key, load/select a model,
+then pick **gateway (custom)** as the engine for any stage under **Settings → General →
+Choose the engine for each stage** (a stage can name its own gateway model; empty = the default
+model). The key is stored separately from run configurations and is never returned by the
+settings API. The gateway has no tools, so each call gets the relevant source inlined (the
+target file for Analyst, the code around the finding for later stages) and is sent to
+`/chat/completions`; the sandbox still builds and runs any PoC it returns. Gateway token usage
+is recorded; gateway spend counts as $0 toward the audit budget.
+
 ## Scoping huge projects
 
 Always set sub-paths for kernels and browsers; the clone becomes sparse.

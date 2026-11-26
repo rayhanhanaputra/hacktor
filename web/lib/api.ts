@@ -93,7 +93,7 @@ export type Target = {
   id: number; path: string; priority: number; attack_surface: string; reason: string; status: string;
   analysis: Record<string, { summary?: string; threat_model?: string; candidates?: number; error?: string; skipped?: string }> | null;
 };
-export type Spec = { engine: "claude" | "codex"; model: string | null; effort: string | null };
+export type Spec = { engine: "claude" | "codex" | "gateway"; model: string | null; effort: string | null };
 export type Routing = {
   scout: Spec; analyst: Spec[]; screen: Spec | "cross"; validate: Spec; patch: Spec; patch_review: Spec | "cross" | null;
   triage: Spec | "cross" | null;
@@ -109,7 +109,7 @@ export type Health = {
   presets: Record<string, Routing>;
 };
 export type RunConfig = {
-  preset: string; routing: Routing | null; include_paths: string[]; exclude_globs: string[]; extensions: string[];
+  preset: string; routing: Routing | null; validate_gateway: boolean; gateway_model: string | null; include_paths: string[]; exclude_globs: string[]; extensions: string[];
   max_targets: number; max_validate: number; max_patch: number; scout_batch_size: number; max_scout_files: number;
   concurrency: number; validate_attempts: number; validate_timeout_s: number; sandbox_run_timeout_s: number;
   agent_timeout_s: number; agent_retries: number; per_call_budget_usd: number; run_budget_usd: number; keep_clone: boolean;
@@ -121,7 +121,7 @@ export type RunConfig = {
 export type NotifySettings = {
   webhook_url: string; telegram_bot_token: string; telegram_chat_id: string; on_run_finished: boolean; on_reproduced: boolean;
 };
-export type AppSettings = { max_parallel_runs: number; defaults: RunConfig; notify: NotifySettings };
+export type AppSettings = { max_parallel_runs: number; defaults: RunConfig; notify: NotifySettings; gateway: { base_url: string; model: string } };
 export type Storage = {
   db_bytes: number; work_bytes: number; repos_bytes: number; clones: number; removable_clones: number;
   kernel_volumes: string[]; docker: boolean;
@@ -181,3 +181,18 @@ export type Stats = {
   patched: number; needs_review: number; reported: number; cost_usd: number; by_severity: Record<string, number>;
 };
 export type Event = { id: number; ts: number; stage: string; level: string; message: string };
+
+/** `value`, but only after it stopped changing for `ms` (search boxes). */
+export function useDebounced<T>(value: T, ms = 300): T {
+  const [v, setV] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setV(value), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return v;
+}
+
+export type Page<T> = { items: T[]; total: number; page: number; page_size: number };
+export type RunPage = Page<Run> & { counts: Record<"all" | "active" | "done" | "failed" | "cancelled", number> };
+export type FindingStats = { total: number; reproduced: number; patched: number; unpatched: number; triage: number; both: number };
+export type FindingPage = Page<FindingRow> & { counts: Record<"open" | "reproduced" | "review" | "all", number>; stats: FindingStats };

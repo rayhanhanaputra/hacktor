@@ -173,6 +173,59 @@ st = settings.load()
 ok(st.max_parallel_runs == 3 and st.defaults.max_targets == 77 and st.defaults.concurrency == 4,
    "an invalid stored value falls back alone; the other settings survive")
 
+# Gateway key stays outside settings responses and run snapshots; model catalog and
+# completion use the same OpenAI-compatible endpoint.
+class GatewayHandler(BaseHTTPRequestHandler):
+    seen = []
+
+    def do_GET(self):
+        self.seen.append((self.path, self.headers.get("Authorization")))
+        payload = {"data": [{"id": "cx/test-model"}]}
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).encode())
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.seen.append((self.path, self.headers.get("Authorization"), body))
+        payload = {"choices": [{"message": {"content": '{"give_up":true}'}}],
+                   "usage": {"prompt_tokens": 11, "completion_tokens": 3}}
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).encode())
+
+    def log_message(self, *a):
+        pass
+
+
+gateway_server = HTTPServer(("127.0.0.1", 0), GatewayHandler)
+threading.Thread(target=gateway_server.serve_forever, daemon=True).start()
+st.gateway.base_url = f"http://127.0.0.1:{gateway_server.server_port}"
+st.gateway.model = "cx/test-model"
+settings.save(st)
+settings.save_gateway_key("test-gateway-secret")
+ok("test-gateway-secret" not in settings.load().model_dump_json(), "gateway key excluded from settings")
+ok(engines.gateway_models(st.gateway, settings.gateway_key()) == ["cx/test-model"], "gateway model catalog")
+ok(GatewayHandler.seen[0][0] == "/v1/models", "origin-only gateway URL uses /v1")
+source_dir = WORK_DIR / "gateway-source"
+source_dir.mkdir(parents=True, exist_ok=True)
+(source_dir / "source.c").write_text("int vulnerable(void) { return 1; }\n")
+from hacktor.config import CodexSettings, EngineSpec, PRESETS, RunConfig
+gw_kw = dict(run_id=new_run(), schema={}, repo_dir=source_dir, workspace=source_dir / "ws", codex=CodexSettings(), timeout_s=10)
+gateway_result = engines.ask(EngineSpec(engine="gateway"), stage="validate", prompt_text="Write a PoC",
+                             context=[("source.c", 1)], **gw_kw)
+ok(gateway_result.data["give_up"] and GatewayHandler.seen[-1][2]["model"] == "cx/test-model"
+   and "vulnerable" in GatewayHandler.seen[-1][2]["messages"][1]["content"],
+   "gateway receives default model and relevant source")
+engines.ask(EngineSpec(engine="gateway", model="kr/other-model"), stage="screen", prompt_text="Screen", context=[], **gw_kw)
+ok(GatewayHandler.seen[-1][2]["model"] == "kr/other-model", "per-stage gateway model overrides the default")
+custom = PRESETS["cross"].model_copy(update={"screen": EngineSpec(engine="gateway", model="kr/other-model")})
+ok(RunConfig(routing=custom).uses_gateway() and not RunConfig().uses_gateway(), "routing detects gateway stages")
+ok(RunConfig(validate_gateway=True, gateway_model="cx/test-model").resolved_routing().validate.engine == "gateway",
+   "legacy validate_gateway maps to the validate stage")
+ok(all(entry[1] == "Bearer test-gateway-secret" for entry in GatewayHandler.seen), "gateway key sent as bearer token")
+gateway_server.shutdown()
+
 # ---------------------------------------------------------------- notifications
 got = []
 
@@ -297,5 +350,34 @@ st4 = engine_auth.FLOWS["codex"].start()
 ok(st4["url"] == "https://auth.openai.com/codex/device" and st4["code"] == "3VJR-1YM8I", f"codex device code parsed ({st4['code']})")
 time.sleep(1.5)
 ok(engine_auth.FLOWS["codex"].state()["state"] == "done", "codex flow finishes when the CLI exits 0")
+
+# ---------------------------------------------------------------- search, pagination, bulk delete
+for x in db.rows("SELECT id FROM runs"):
+    api._delete_run(x["id"])
+srch = [new_run("done") for _ in range(7)]
+db.execute("UPDATE runs SET repo_url='https://github.com/acme/needle_lib' WHERE id=?", (srch[0],))
+busy = new_run("running")
+for i, rid in enumerate(srch[:3]):
+    for j in range(4):
+        db.execute("INSERT INTO findings(run_id,title,file,line,function,bug_class,status,severity,cvss,found_by,description,created_at) "
+                   "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (rid, f"bug {i}-{j}", f"src/f{j}.c", 1, "fn", "uaf", ["reproduced", "kept", "screened_out", "duplicate"][j],
+                    "high", [9.8, 5.0, 3.0, 7.5][j], "claude+codex" if j == 0 else "codex", "d", time.time() + i * 10 + j))
+pg = api.list_runs(page=1, page_size=3)
+ok(pg["total"] == 8 and len(pg["items"]) == 3 and pg["items"][0]["id"] == busy, "audits paginate newest first")
+ok(api.list_runs(page=3, page_size=3)["items"][-1]["id"] == srch[0], "last audits page holds the oldest")
+ok([r["id"] for r in api.list_runs(q="needle_", page=1)["items"]] == [srch[0]], "audit search matches repo (LIKE escaped)")
+ok(api.list_runs(q="needle%", page=1)["total"] == 0, "a % in the search is literal")
+ok(api.list_runs(status="active", page=1)["total"] == 1 and api.list_runs(page=1)["counts"]["done"] == 7, "audit status filter and counts")
+fp = api.all_findings(page=1, page_size=2, view="all")
+ok(fp["total"] == 9 and len(fp["items"]) == 2 and fp["items"][0]["cvss"] == 9.8, "vulns paginate, highest risk first, screened-out excluded")
+ok(fp["counts"] == {"open": 6, "reproduced": 3, "review": 6, "all": 9}, f"vuln view counts ({fp['counts']})")
+ok(api.all_findings(page=1, q="bug 1-", view="all")["total"] == 3, "vuln search by title")
+ok(api.all_findings(page=1, both=True, view="all")["total"] == 3 and api.all_findings(page=1, min_cvss=7, view="all")["total"] == 6,
+   "vuln filters (both engines, CVSS)")
+ok(api.all_findings(page=1, view="all")["stats"]["reproduced"] == 3, "vuln stats cover every page")
+res = api.delete_runs(api.DeleteRuns(ids=[srch[0], srch[1], busy, 999999]))
+ok(res == {"deleted": [srch[0], srch[1]], "skipped": [busy]}, f"bulk delete skips running audits ({res})")
+ok(db.row("SELECT COUNT(*) n FROM findings WHERE run_id IN (?,?)", (srch[0], srch[1]))["n"] == 0, "bulk delete removes findings")
 
 sys.exit(1 if FAILED else 0)

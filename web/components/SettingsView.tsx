@@ -4,6 +4,7 @@ import { useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import EnginesTab from "@/components/EnginesTab";
 import { RoutingPicker } from "@/components/NewRun";
+import RoutingEditor from "@/components/RoutingEditor";
 import Setup from "@/components/Setup";
 import { api, type AppSettings, bytes, type Health, type Storage } from "@/lib/api";
 
@@ -25,10 +26,15 @@ export default function SettingsView() {
   const [tab, setTab] = useState<Tab>(TABS.includes(initialTab as Tab) ? (initialTab as Tab) : "General");
   const [msg, setMsg] = useState<{ ok: boolean; t: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [gatewayKey, setGatewayKey] = useState("");
+  const [keySaved, setKeySaved] = useState(false);
+  const [models, setModels] = useState<string[]>([]);
+  const [gatewayBusy, setGatewayBusy] = useState(false);
 
   useEffect(() => {
     api<AppSettings>("/settings").then((x) => { setS(x); setSaved(JSON.stringify(x)); }).catch((e) => setMsg({ ok: false, t: e.message }));
     api<Health>("/health").then((h) => setPresets(h.presets)).catch(() => {});
+    api<{ key_saved: boolean }>("/engines/gateway").then((x) => setKeySaved(x.key_saved)).catch(() => {});
   }, []);
 
   if (!s) return <div className="card empty">{msg ? `Backend unreachable: ${msg.t}` : "Loading settings…"}</div>;
@@ -81,7 +87,20 @@ export default function SettingsView() {
             <>
               <div>
                 <h2 style={{ fontSize: 20, fontWeight: 500, marginBottom: 14 }}>Default engine routing</h2>
-                <RoutingPicker presets={presets} value={d.preset} onChange={(preset) => set({ preset, routing: null })} />
+                <RoutingPicker presets={presets} value={d.preset} onChange={(preset) => set({ preset, routing: null })} routing={d.routing} hideStages={!!d.routing} />
+                {presets[d.preset] && (
+                  <label className="switch" style={{ marginTop: 16 }}>
+                    <input type="checkbox" checked={!!d.routing}
+                      onChange={(e) => set({ routing: e.target.checked ? structuredClone(presets[d.preset]) : null })} />
+                    <span className="track" />Choose the engine for each stage
+                  </label>
+                )}
+                {d.routing && (
+                  <div style={{ marginTop: 14 }}>
+                    <p className="sub" style={{ marginTop: 0 }}>Starts from the selected preset. Leave model or effort empty for the engine default. Picking another preset resets this.</p>
+                    <RoutingEditor value={d.routing} onChange={(routing) => set({ routing })} />
+                  </div>
+                )}
               </div>
               <div className="grid-form">
                 {num("Audits at the same time", s.max_parallel_runs, (n) => setS({ ...s, max_parallel_runs: Math.max(1, Math.min(8, n)) }),
@@ -234,11 +253,28 @@ export default function SettingsView() {
             </>
           )}
 
-          {tab === "Engines" && <EnginesTab />}
+          {tab === "Engines" && <EnginesTab>
+            <div className="card"><div className="card-body stack" style={{ gap: 12 }}>
+              <h2 style={{ fontSize: 18, margin: 0 }}>Custom gateway</h2>
+              <p className="sub">OpenAI-compatible gateway (e.g. 9Router), usable as an engine for any stage. Enter the gateway URL (the <code>/v1</code> path is added if omitted), save settings, then load its models.</p>
+              <div><label className="field">Base URL</label><input type="url" placeholder="https://gateway.example/v1" value={s.gateway.base_url} onChange={(e) => setS({ ...s, gateway: { ...s.gateway, base_url: e.target.value } })} /></div>
+              <div><label className="field">API key {keySaved && <span className="tag good">Saved</span>}</label>
+                <div className="row"><input type="password" autoComplete="new-password" placeholder={keySaved ? "Enter a new key to replace the saved one" : "API key"} value={gatewayKey} onChange={(e) => setGatewayKey(e.target.value)} style={{ flex: "1 1 300px" }} />
+                  <button className="btn" disabled={gatewayBusy || !gatewayKey.trim()} onClick={async () => { setGatewayBusy(true); try { await api("/engines/gateway/key", { method: "PUT", body: JSON.stringify({ key: gatewayKey }) }); setGatewayKey(""); setKeySaved(true); setMsg({ ok: true, t: "Gateway key saved." }); } catch (e) { setMsg({ ok: false, t: (e as Error).message }); } setGatewayBusy(false); }}>Save key</button>
+                  {keySaved && <button className="btn danger" disabled={gatewayBusy} onClick={async () => { setGatewayBusy(true); try { await api("/engines/gateway/key", { method: "DELETE" }); setKeySaved(false); setMsg({ ok: true, t: "Gateway key removed." }); } catch (e) { setMsg({ ok: false, t: (e as Error).message }); } setGatewayBusy(false); }}>Remove key</button>}</div>
+              </div>
+              <div><label className="field">Default model</label><div className="row">
+                <input list="gateway-models" placeholder="Choose or enter model ID" value={s.gateway.model} onChange={(e) => setS({ ...s, gateway: { ...s.gateway, model: e.target.value } })} style={{ flex: "1 1 300px" }} />
+                <datalist id="gateway-models">{models.filter((m) => m.toLowerCase().includes(s.gateway.model.toLowerCase())).slice(0, 100).map((m) => <option key={m} value={m} />)}</datalist>
+                <button className="btn" disabled={gatewayBusy || !keySaved || dirty} title={dirty ? "Save settings first" : undefined} onClick={async () => { setGatewayBusy(true); try { const r = await api<{ models: string[] }>("/engines/gateway/models"); setModels(r.models); setMsg({ ok: true, t: `Loaded ${r.models.length} models.` }); } catch (e) { setMsg({ ok: false, t: (e as Error).message }); } setGatewayBusy(false); }}>Load models</button>
+              </div></div>
+              <div className="hint">To use the gateway, pick <b>gateway</b> as the engine for a stage under General → “Choose the engine for each stage”. The model above is the default when a stage leaves its model empty.</div>
+            </div></div>
+          </EnginesTab>}
 
           {tab === "Account" && <AccountTab />}
 
-          {tab !== "Account" && tab !== "Engines" && <div className="savebar">
+          {tab !== "Account" && <div className="savebar">
             <button className="btn primary" disabled={!dirty || saving} onClick={save} style={{ padding: "11px 22px" }}>
               {saving ? "Saving…" : "Save settings"}
             </button>

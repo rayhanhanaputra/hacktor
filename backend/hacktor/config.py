@@ -6,7 +6,7 @@ import warnings
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROMPTS_DIR = BACKEND_DIR / "prompts"
@@ -15,7 +15,7 @@ DB_PATH = DATA_DIR / "hacktor.db"
 REPOS_DIR = DATA_DIR / "repos"
 WORK_DIR = DATA_DIR / "work"
 
-EngineName = Literal["claude", "codex"]
+EngineName = Literal["claude", "codex", "gateway"]  # gateway = the OpenAI-compatible one in Settings → Engines
 
 # Routing has a stage called "validate", which shadows a deprecated BaseModel method; harmless.
 warnings.filterwarnings("ignore", message='Field name "validate"')
@@ -23,11 +23,12 @@ warnings.filterwarnings("ignore", message='Field name "validate"')
 
 # Model / effort names end up as CLI arguments: keep them to plain identifiers.
 CLI_TOKEN = r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}$"
+MODEL_ID = r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,119}$"  # gateway model IDs look like "provider/model"
 
 
 class EngineSpec(BaseModel):
     engine: EngineName
-    model: str | None = Field(None, pattern=CLI_TOKEN)   # None -> the engine's own default (codex: ~/.codex/config.toml)
+    model: str | None = Field(None, pattern=MODEL_ID)    # None -> the engine's own default (codex: ~/.codex/config.toml; gateway: Settings)
     effort: str | None = Field(None, pattern=CLI_TOKEN)  # claude: --effort; codex: model_reasoning_effort
 
 
@@ -48,6 +49,16 @@ class Routing(BaseModel):
     patch_review: EngineSpec | Literal["cross"] | None
     # post-reproduction exploitability triage ("cross" = not the engine that wrote the PoC)
     triage: EngineSpec | Literal["cross"] | None = "cross"
+
+    @field_validator("analyst")
+    @classmethod
+    def _analysts(cls, v: list[EngineSpec]) -> list[EngineSpec]:
+        # analyst work is keyed per engine (one session per target per engine)
+        if not v:
+            raise ValueError("at least one analyst engine is required")
+        if len({s.engine for s in v}) != len(v):
+            raise ValueError("each engine may appear only once among the analysts")
+        return v
 
 
 PRESETS: dict[str, Routing] = {
@@ -118,6 +129,9 @@ class RunConfig(BaseModel):
     preset: str = "cross"
     routing: Routing | None = None  # full override; otherwise PRESETS[preset]
     codex: CodexSettings = Field(default_factory=CodexSettings)
+    # Use the configured OpenAI-compatible gateway for PoC generation only.
+    validate_gateway: bool = False
+    gateway_model: str | None = Field(None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
 
     # --- scope -------------------------------------------------------------
     ref: str | None = Field(None, description="Branch/tag to clone (default branch if empty)")
@@ -182,12 +196,21 @@ class RunConfig(BaseModel):
         cross = any(x == "cross" for x in (r.screen, r.patch_review, r.triage))
         return any(s.engine == "codex" for s in specs) or cross  # "cross" judges with the other engine
 
+    def uses_gateway(self) -> bool:
+        r = self.resolved_routing()
+        specs = [r.scout, *r.analyst, r.validate, r.patch, r.screen, r.patch_review, r.triage]
+        return any(isinstance(s, EngineSpec) and s.engine == "gateway" for s in specs)
+
     def resolved_routing(self) -> Routing:
         if self.routing:
-            return self.routing
-        if self.preset not in PRESETS:
+            r = self.routing
+        elif self.preset not in PRESETS:
             raise ValueError(f"unknown preset {self.preset!r}; choose from {sorted(PRESETS)}")
-        return PRESETS[self.preset]
+        else:
+            r = PRESETS[self.preset]
+        if self.validate_gateway:  # older settings: "use the gateway for validation"
+            r = r.model_copy(update={"validate": EngineSpec(engine="gateway", model=self.gateway_model)})
+        return r
 
 
 def cross_of(found_by: str, analysts: list[EngineSpec]) -> EngineSpec:
@@ -198,7 +221,7 @@ def cross_of(found_by: str, analysts: list[EngineSpec]) -> EngineSpec:
     for spec in analysts:
         if spec.engine not in producers:
             return spec
-    other = {"claude": "codex", "codex": "claude"}
+    other = {"claude": "codex", "codex": "claude", "gateway": "claude"}
     if len(producers) == 1:
         p = next(iter(producers))
         return EngineSpec(engine=other[p])  # type: ignore[arg-type]

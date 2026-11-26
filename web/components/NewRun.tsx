@@ -18,14 +18,16 @@ function SpecChip({ s }: { s: Spec | "cross" | null }) {
   if (s === "cross") return <span className="tag accent">the other engine</span>;
   return (
     <span className="tag outline">
-      <span className="dot" style={{ color: s.engine === "codex" ? "var(--series-codex)" : "var(--series-claude)" }} />
+      <span className="dot" style={{ color: s.engine === "codex" ? "var(--series-codex)" : s.engine === "gateway" ? "var(--series-gateway)" : "var(--series-claude)" }} />
       {s.engine}{s.model ? ` · ${s.model}` : ""}
     </span>
   );
 }
 
-export function RoutingPicker({ presets, value, onChange }: { presets: Record<string, Routing>; value: string; onChange: (p: string) => void }) {
-  const r = presets[value];
+export function RoutingPicker({ presets, value, onChange, routing, hideStages }: {
+  presets: Record<string, Routing>; value: string; onChange: (p: string) => void; routing?: Routing | null; hideStages?: boolean;
+}) {
+  const r = routing ?? presets[value];
   const rows: [string, React.ReactNode][] = r ? [
     ["Scout", <SpecChip key="s" s={r.scout} />],
     ["Analyst", <span key="a" className="row" style={{ gap: 6 }}>{r.analyst.map((a, i) => <SpecChip key={i} s={a} />)}</span>],
@@ -45,7 +47,8 @@ export function RoutingPicker({ presets, value, onChange }: { presets: Record<st
           </button>
         ))}
       </div>
-      {r && <div className="kv">{rows.map(([k, v]) => <Fragment key={k}><div className="k">{k}</div><div>{v}</div></Fragment>)}</div>}
+      {routing && !hideStages && <div className="hint" style={{ marginBottom: 8 }}>Custom stage routing from Settings.</div>}
+      {r && !hideStages && <div className="kv">{rows.map(([k, v]) => <Fragment key={k}><div className="k">{k}</div><div>{v}</div></Fragment>)}</div>}
     </>
   );
 }
@@ -127,7 +130,7 @@ export default function NewRun() {
           </div>
           <div className="card">
             <div className="card-head"><h2>Engine routing</h2><span className="meta">who runs each stage</span></div>
-            <div className="card-body"><RoutingPicker presets={presets} value={chosen} onChange={setPreset} /></div>
+            <div className="card-body"><RoutingPicker presets={presets} value={chosen} onChange={setPreset} routing={chosen === defaults?.preset ? defaults?.routing : null} /></div>
           </div>
         </div>
 

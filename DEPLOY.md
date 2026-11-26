@@ -99,7 +99,7 @@ cd /opt/hacktor/backend && .venv/bin/pip install -r requirements-dev.txt && .ven
 ```
 On the server, run them as the `hacktor` user after building the sandbox image: the Docker test then
 checks that PoCs can build inside the sandbox under that user's uid. CI (`.github/workflows/ci.yml`)
-runs the same tests, plus the dashboard type-check, lint and build, on every push.
+runs the same tests, plus the dashboard type-check, lint and build, when started by hand from the Actions tab.
 
 ## Notifications and disk
 

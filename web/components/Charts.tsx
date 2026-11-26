@@ -49,14 +49,13 @@ export function Funnel({ steps }: { steps: { label: string; n: number }[] }) {
   );
 }
 
-const ENGINES = ["claude", "codex"] as const;
-const STAGE_ORDER = ["scout", "analyst", "screen", "validate", "patch", "patch_review"];
+const ENGINES = ["claude", "codex", "gateway"] as const;
+const STAGE_ORDER = ["scout", "analyst", "screen", "validate", "triage", "patch", "patch_review"];
 
-/** Cost per stage, stacked by engine (2 categorical slots), legend + hover. */
+/** Cost per stage, stacked by engine (3 categorical slots), legend + hover. */
 export function CostByStage({ costs }: { costs: Cost[] }) {
   const [tip, setTip] = useState<Tip>(null);
   const stages = STAGE_ORDER.filter((s) => costs.some((c) => c.stage === s));
-  const anyEst = costs.some((c) => c.engine === "codex");
   const val = (c: Cost) => c.usd;
   const totals = stages.map((s) => costs.filter((c) => c.stage === s).reduce((a, c) => a + val(c), 0));
   const max = Math.max(0.0001, ...totals);
@@ -64,8 +63,8 @@ export function CostByStage({ costs }: { costs: Cost[] }) {
   return (
     <div>
       <div className="legend">
-        {ENGINES.map((e) => (
-          <span key={e}><i style={{ background: `var(--series-${e})` }} />{e}{e === "codex" ? " (estimated)" : ""}</span>
+        {ENGINES.filter((e) => costs.some((c) => c.engine === e)).map((e) => (
+          <span key={e}><i style={{ background: `var(--series-${e})` }} />{e === "gateway" ? "gateway (custom)" : e}</span>
         ))}
       </div>
       {stages.map((s, i) => (
@@ -82,7 +81,7 @@ export function CostByStage({ costs }: { costs: Cost[] }) {
                   style={{ width: `${w}%`, minWidth: 4, background: `var(--series-${e})`, borderRadius: 4, cursor: "default" }}
                   onMouseMove={(ev) => setTip({ x: ev.clientX, y: ev.clientY, lines: [
                     `${s} · ${e}`,
-                    `${usd(c.usd)}${e === "codex" ? " est." : ""}`,
+                    usd(c.usd),
                     `${c.calls} calls · ${Math.round(c.seconds)}s`,
                     `${tokens(c.input_tokens)} in / ${tokens(c.output_tokens)} out tokens`,
                   ] })}
@@ -94,11 +93,6 @@ export function CostByStage({ costs }: { costs: Cost[] }) {
           <span className="mono" style={{ textAlign: "right" }}>{usd(totals[i])}</span>
         </div>
       ))}
-      {anyEst && (
-        <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
-          Codex reports tokens only; its dollars are estimated from the price table in the run config (0 = not set).
-        </p>
-      )}
       <Tooltip tip={tip} />
     </div>
   );

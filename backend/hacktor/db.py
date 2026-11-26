@@ -91,7 +91,8 @@ MIGRATIONS = {  # table -> {column: type}; added if an older DB lacks them
 
 
 def init() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    DATA_DIR.chmod(0o700)  # settings contain API keys and notification credentials
     with conn() as c:
         c.executescript(SCHEMA)
         for table, cols in MIGRATIONS.items():
@@ -105,6 +106,7 @@ def init() -> None:
             "UPDATE runs SET status='failed', error='interrupted: the server stopped while this audit was running' "
             "WHERE status='running'"
         )
+    DB_PATH.chmod(0o600)
 
 
 @contextmanager
