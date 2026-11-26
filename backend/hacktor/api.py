@@ -123,7 +123,8 @@ def auth_password(body: PasswordChange, request: Request, response: Response) ->
     return {"ok": True}
 
 
-JSON_COLS = ("config", "profile", "poc", "validation_log", "patch_review", "evidence", "triage", "revalidation")
+JSON_COLS = ("config", "profile", "poc", "validation_log", "patch_review", "evidence", "triage", "revalidation",
+             "ai_validation")
 ROW_COLS = ("f.id, f.run_id, f.title, f.file, f.line, f.function, f.bug_class, f.severity, f.confidence, f.status, "
             "f.found_by, f.screened_by, f.patch_status, f.review_status, f.duplicate_of, f.cvss, f.privilege, "
             "f.created_at, substr(f.description, 1, 220) AS summary, r.repo_url, r.commit_sha, "
@@ -327,7 +328,7 @@ def _enqueue(repo_url: str, overrides: dict[str, Any]) -> int:
             if not gateway.base_url or not settings.gateway_key():
                 raise ValueError("a stage uses the gateway engine: set its URL and API key in Settings → Engines")
             r = cfg.resolved_routing()
-            specs = [r.scout, *r.analyst, r.validate, r.patch, r.screen, r.patch_review, r.triage]
+            specs = [r.scout, *r.analyst, r.validate, r.patch, r.screen, r.patch_review, r.triage, r.ai_validate]
             if not gateway.model and any(isinstance(s, EngineSpec) and s.engine == "gateway" and not s.model for s in specs):
                 raise ValueError("a gateway stage has no model: pick one for that stage or a default model in Settings → Engines")
             if cfg.validate_gateway:
@@ -393,7 +394,8 @@ def get_run(rid: int) -> dict:
     by_status = {x["status"]: x["n"] for x in
                  db.rows("SELECT status, COUNT(*) n FROM findings WHERE run_id=? GROUP BY status", (rid,))}
     total = sum(by_status.values())
-    screened_in = sum(by_status.get(s, 0) for s in ("kept_static", "kept", "not_reproduced", "reproduced", "duplicate"))
+    screened_in = sum(by_status.get(s, 0) for s in ("kept_static", "kept", "not_reproduced", "reproduced", "duplicate",
+                                                     "ai_confirmed", "ai_refuted"))
     validated = sum(by_status.get(s, 0) for s in ("not_reproduced", "reproduced", "duplicate"))
     repro = by_status.get("reproduced", 0) + by_status.get("duplicate", 0)
     targets = db.row("SELECT COUNT(*) n FROM targets WHERE run_id=?", (rid,))["n"]
@@ -406,6 +408,7 @@ def get_run(rid: int) -> dict:
         {"stage": "screen", "label": "Survived screen", "n": screened_in},
         {"stage": "validate", "label": "Validated", "n": validated},
         {"stage": "validate", "label": "Reproduced", "n": repro},
+        {"stage": "ai_validate", "label": "AI-validated", "n": by_status.get("ai_confirmed", 0)},
         {"stage": "dedup", "label": "Unique", "n": by_status.get("reproduced", 0)},
         {"stage": "triage", "label": "Exploitable", "n": db.row(
             "SELECT COUNT(*) n FROM findings WHERE run_id=? AND status='reproduced' AND "
@@ -499,9 +502,9 @@ def run_findings(rid: int) -> list[dict]:
 
 # ====================================================================== findings
 FINDING_VIEWS = {
-    "open": "f.status NOT IN ('duplicate','not_reproduced')",
+    "open": "f.status NOT IN ('duplicate','not_reproduced','ai_refuted')",
     "reproduced": "f.status='reproduced'",
-    "review": "f.status IN ('reproduced','kept','kept_static') AND f.review_status='unreviewed'",
+    "review": "f.status IN ('reproduced','ai_confirmed','kept','kept_static') AND f.review_status='unreviewed'",
     "all": "1=1",
 }
 # same order as sevOf() in the dashboard: CVSS band first, else the model's severity
@@ -547,7 +550,7 @@ def all_findings(limit: Annotated[int, Query(ge=1, le=5000)] = 1000, page: Annot
     n = lambda c: db.row(f"SELECT COUNT(*) n{base} AND {c}", tuple(bargs))["n"]  # noqa: E731
     stats = {"total": n("1=1"), "reproduced": n("f.status='reproduced'"), "patched": n("f.patch_status='verified'"),
              "unpatched": n("f.status='reproduced' AND COALESCE(f.patch_status,'')<>'verified'"),
-             "triage": n("f.status IN ('kept','kept_static')"), "both": n("f.found_by LIKE '%+%'")}
+             "triage": n("f.status IN ('kept','kept_static')"), "ai_confirmed": n("f.status='ai_confirmed'"), "both": n("f.found_by LIKE '%+%'")}
     return {"items": items, "total": total, "page": page, "page_size": page_size, "counts": counts, "stats": stats}
 
 
@@ -555,18 +558,18 @@ def all_findings(limit: Annotated[int, Query(ge=1, le=5000)] = 1000, page: Annot
 def stats() -> dict:
     one = lambda sql: db.row(sql)["n"]  # noqa: E731
     sev = db.rows("SELECT COALESCE(severity,'unrated') s, COUNT(*) n FROM findings "
-                  "WHERE status IN ('reproduced','kept','kept_static') GROUP BY s")
+                  "WHERE status IN ('reproduced','ai_confirmed','kept','kept_static') GROUP BY s")
     return {
         "audits": one("SELECT COUNT(*) n FROM runs"),
         "running": one("SELECT COUNT(*) n FROM runs WHERE status='running'"),
         "queued": one("SELECT COUNT(*) n FROM runs WHERE status='queued'"),
         "repos": one("SELECT COUNT(DISTINCT repo_url) n FROM runs"),
         "candidates": one("SELECT COUNT(*) n FROM findings"),
-        "open": one("SELECT COUNT(*) n FROM findings WHERE status IN ('reproduced','kept','kept_static') "
+        "open": one("SELECT COUNT(*) n FROM findings WHERE status IN ('reproduced','ai_confirmed','kept','kept_static') "
                     "AND review_status NOT IN ('rejected','reported')"),
         "reproduced": one("SELECT COUNT(*) n FROM findings WHERE status='reproduced'"),
         "patched": one("SELECT COUNT(*) n FROM findings WHERE patch_status='verified'"),
-        "needs_review": one("SELECT COUNT(*) n FROM findings WHERE status IN ('reproduced','kept','kept_static') "
+        "needs_review": one("SELECT COUNT(*) n FROM findings WHERE status IN ('reproduced','ai_confirmed','kept','kept_static') "
                             "AND review_status='unreviewed'"),
         "reported": one("SELECT COUNT(*) n FROM findings WHERE review_status='reported'"),
         "cost_usd": db.row("SELECT COALESCE(SUM(usd),0) n FROM costs")["n"],

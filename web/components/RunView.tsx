@@ -145,7 +145,8 @@ function Targets({ run }: { run: RunDetail }) {
           {run.targets.map((t) => (
             <Fragment key={t.id}>
               <tr className="click" onClick={() => setOpen(open === t.id ? null : t.id)}>
-                <td><span className={`score ${t.priority >= 5 ? "critical" : t.priority >= 4 ? "high" : "medium"}`} style={{ minWidth: 36, height: 26, fontSize: 12.5 }}>P{t.priority}</span></td>
+                <td><span className={`score ${t.priority >= 5 ? "critical" : t.priority >= 4 ? "high" : "medium"}`} style={{ minWidth: 36, height: 26, fontSize: 12.5 }}
+                  title="Scout priority: P1 = highest (attacker input parsed directly here)">P{Math.max(1, 6 - t.priority)}</span></td>
                 <td className="mono">{t.path}</td>
                 <td className="sub">{t.attack_surface}</td>
                 <td>

@@ -7,9 +7,9 @@ import { EngineTags, Empty, ExploitTag, PatchTag, Pager, PRIV, repoName, Risk, s
 import { ago, type FindingPage, type FindingRow, type FindingStats, useDebounced, usePoll } from "@/lib/api";
 
 const VIEWS: Record<string, (f: FindingRow) => boolean> = {
-  Open: (f) => !["candidate", "screened_out", "duplicate", "not_reproduced"].includes(f.status),
+  Open: (f) => !["candidate", "screened_out", "duplicate", "not_reproduced", "ai_refuted"].includes(f.status),
   Reproduced: (f) => f.status === "reproduced",
-  "Needs review": (f) => ["reproduced", "kept", "kept_static"].includes(f.status) && f.review_status === "unreviewed",
+  "Needs review": (f) => ["reproduced", "ai_confirmed", "kept", "kept_static"].includes(f.status) && f.review_status === "unreviewed",
   Everything: (f) => f.status !== "candidate",
 };
 

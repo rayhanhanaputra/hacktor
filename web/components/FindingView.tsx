@@ -10,7 +10,7 @@ import { ago, api, type Finding, type Revalidation, usePoll } from "@/lib/api";
 export default function FindingView() {
   const { id } = useParams<{ id: string }>();
   const { data: f, error, setData } = usePoll<Finding>(`/findings/${id}`, 6000);
-  const [tab, setTab] = useState<"risk" | "solution" | "poc">("risk");
+  const [tab, setTab] = useState<"risk" | "solution" | "poc" | "ai">("risk");
 
   if (error && !f) return <div className="card empty">Error: {error}</div>;
   if (!f) return <div className="card empty">Loading vulnerability…</div>;
@@ -20,6 +20,7 @@ export default function FindingView() {
     ["risk", "Risks", null],
     ["solution", "Solution", f.patch_diff ? 1 : null],
     ["poc", "Proof of concept", f.validation_log?.length ?? null],
+    ["ai", "AI validation", f.ai_validation ? 1 : null],
   ] as const;
 
   return (
@@ -63,6 +64,7 @@ export default function FindingView() {
             {tab === "risk" && <RiskTab f={f} />}
             {tab === "solution" && <SolutionTab f={f} />}
             {tab === "poc" && <PocTab f={f} />}
+            {tab === "ai" && <AiTab f={f} />}
           </div>
         </div>
 
@@ -192,7 +194,7 @@ function SolutionTab({ f }: { f: Finding }) {
 
 function PocTab({ f }: { f: Finding }) {
   if (!f.validation_log?.length)
-    return <p className="muted">{f.status === "kept_static" ? "Not demonstrable as a crash (injection, deserialisation, logic or permission bug). Validate manually." : "No validation attempts yet."}</p>;
+    return <p className="muted">{f.ai_validation ? "Not demonstrable as a crash: see the AI validation tab." : f.status === "kept_static" ? "Not demonstrable as a crash (injection, deserialisation, logic or permission bug)." : "No validation attempts yet."}</p>;
   return (
     <>
       {f.poc && (
@@ -234,11 +236,14 @@ function PocTab({ f }: { f: Finding }) {
 function Timeline({ f }: { f: Finding }) {
   const screened = !["candidate"].includes(f.status);
   const validated = ["reproduced", "not_reproduced", "duplicate"].includes(f.status);
+  const ai = f.ai_validation;
   const reproduced = f.status === "reproduced" || f.status === "duplicate";
   const steps: { t: string; d: string; st: "done" | "fail" | "" }[] = [
     { t: "Discovered", d: `${f.found_by} analyst · ${ago(f.created_at)}`, st: "done" },
     { t: "Screened", d: !screened ? "pending" : f.status === "screened_out" ? `dropped by ${f.screened_by ?? "screener"}` : `kept by ${f.screened_by ?? "screener"}`, st: screened ? (f.status === "screened_out" ? "fail" : "done") : "" },
-    { t: "Sandbox validation", d: f.status === "kept_static" ? "manual validation needed" : validated ? (reproduced ? "crash confirmed" : "not reproduced") : "pending", st: validated ? (reproduced ? "done" : "fail") : "" },
+    { t: "Sandbox validation", d: validated ? (reproduced ? "crash confirmed" : "not reproduced") : ai || f.status === "kept_static" ? "not a crash bug: AI validator" : "pending", st: validated ? (reproduced ? "done" : "fail") : "" },
+    { t: "AI validation", d: ai ? `${ai.verdict}${ai.confidence ? ` (${ai.confidence})` : ""}${ai.by ? ` · ${ai.by}` : ""}${ai.rounds?.length ? ` · ${ai.rounds.length} sandbox PoC run(s)` : ""}` : validated ? "n/a (sandbox decided)" : "pending",
+      st: ai ? (ai.verdict === "confirmed" ? "done" : ai.verdict === "refuted" ? "fail" : "") : "" },
     { t: "Exploitability triage", d: f.triage ? `${f.triage.exploitability} · ${f.triage.impact_class}` : reproduced ? "pending" : "n/a", st: f.triage ? "done" : "" },
     { t: "Patch", d: f.patch_status === "verified" ? "verified against PoC + reviewed" : f.patch_status === "failed" ? "rejected, needs rework" : "not yet", st: f.patch_status === "verified" ? "done" : f.patch_status === "failed" ? "fail" : "" },
     { t: "Revalidated on latest", d: f.revalidation?.state === "done" ? `${(f.revalidation.result ?? "").replaceAll("_", " ")} · ${ago(f.revalidation.at)}` : f.revalidation?.state === "running" ? "running…" : "not yet", st: f.revalidation?.state === "done" ? (f.revalidation.result === "still_reproduces" ? "done" : "fail") : "" },
@@ -343,5 +348,41 @@ function RevalidateBox({ f, onStart }: { f: Finding; onStart: () => void }) {
         {err && <div className="tag bad" style={{ marginTop: 8 }}>{err}</div>}
       </div>
     </div>
+  );
+}
+
+function AiTab({ f }: { f: Finding }) {
+  const a = f.ai_validation;
+  if (!a) return <p className="muted">{["reproduced", "not_reproduced", "duplicate"].includes(f.status) ? "The crash sandbox decided this finding; no AI validation needed." : "Not AI-validated yet."}</p>;
+  const tone = a.verdict === "confirmed" ? "bad" : a.verdict === "refuted" ? "good" : "warn";
+  return (
+    <>
+      <div className="row" style={{ marginBottom: 14 }}>
+        <span className={`tag ${tone}`}>{a.verdict === "confirmed" ? "Confirmed exploitable" : a.verdict === "refuted" ? "Not exploitable" : a.verdict === "error" ? "Validator error" : "Inconclusive: needs a human"}</span>
+        {a.confidence && <span className="tag outline">{a.confidence} confidence</span>}
+        {a.by && <EngineTags s={a.by} />}
+      </div>
+      {a.reasoning && (<><div className="section-title">Reasoning</div><p className="prose">{a.reasoning}</p></>)}
+      {a.exploit_scenario && (<><div className="section-title">Scenario</div><p className="prose">{a.exploit_scenario}</p></>)}
+      {!!a.evidence?.length && (
+        <>
+          <div className="section-title">Evidence</div>
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            {a.evidence.map((e, i) => <li key={i}><span className="mono">{e.file}{e.line ? `:${e.line}` : ""}</span> {e.note}</li>)}
+          </ul>
+        </>
+      )}
+      {a.rounds?.map((r) => (
+        <div key={r.round}>
+          <div className="section-title">Sandbox PoC round {r.round}</div>
+          <p className="sub" style={{ margin: "0 0 6px" }}>Expected evidence: {r.expected_evidence}</p>
+          <pre>{`$ ${r.build_cmd}\n$ ${r.run_cmd}\n\n${r.output_tail}`}</pre>
+        </div>
+      ))}
+      {a.poc?.files?.map((fl) => (
+        <div key={fl.path}><div className="section-title mono">{fl.path}</div><pre>{fl.content}</pre></div>
+      ))}
+      <p className="sub" style={{ marginTop: 14 }}>An AI verdict, not a sandbox crash. Confirm or reject it in Human review.</p>
+    </>
   );
 }

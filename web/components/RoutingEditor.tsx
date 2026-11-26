@@ -11,12 +11,13 @@ const EFFORTS: Record<Engine, string[]> = { claude: ["low", "medium", "high", "x
 const LABEL: Record<Engine, string> = { claude: "claude", codex: "codex", gateway: "gateway (custom)" };
 
 type Single = "scout" | "validate" | "patch";
-type Judge = "screen" | "triage" | "patch_review";
+type Judge = "screen" | "triage" | "patch_review" | "ai_validate";
 const STAGES: { key: Single | Judge | "analyst"; label: string; hint: string; cross?: boolean; off?: boolean }[] = [
   { key: "scout", label: "Scout", hint: "Ranks files to audit. A cheap model is enough." },
   { key: "analyst", label: "Analyst", hint: "Every checked engine audits every target; findings are merged." },
   { key: "screen", label: "Screen", hint: "Filters candidates before the sandbox.", cross: true },
-  { key: "validate", label: "Proof of concept", hint: "Writes and iterates the PoC in the sandbox." },
+  { key: "validate", label: "Proof of concept", hint: "Writes and iterates the crash PoC in the sandbox." },
+  { key: "ai_validate", label: "AI validation", hint: "Judges what the sandbox can't (injection, logic, …), optionally with its own sandbox PoC.", cross: true, off: true },
   { key: "triage", label: "Exploitability triage", hint: "Judges reproduced bugs.", cross: true, off: true },
   { key: "patch", label: "Patch", hint: "Writes a candidate fix." },
   { key: "patch_review", label: "Patch review", hint: "Reviews each patch.", cross: true, off: true },
@@ -63,7 +64,7 @@ export default function RoutingEditor({ value, onChange }: { value: Routing; onC
         </div>
       );
     }
-    const cur = value[key.key] as Spec | "cross" | null;
+    const cur = (value[key.key] === undefined ? "cross" : value[key.key]) as Spec | "cross" | null;
     const mode = cur === null ? "off" : cur === "cross" ? "cross" : cur.engine;
     return (
       <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>

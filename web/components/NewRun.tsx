@@ -33,6 +33,7 @@ export function RoutingPicker({ presets, value, onChange, routing, hideStages }:
     ["Analyst", <span key="a" className="row" style={{ gap: 6 }}>{r.analyst.map((a, i) => <SpecChip key={i} s={a} />)}</span>],
     ["Screen", <SpecChip key="sc" s={r.screen} />],
     ["Proof of concept", <SpecChip key="v" s={r.validate} />],
+    ["AI validation", <SpecChip key="av" s={r.ai_validate === undefined ? "cross" : r.ai_validate} />],
     ["Exploitability triage", <SpecChip key="t" s={r.triage ?? null} />],
     ["Patch", <SpecChip key="p" s={r.patch} />],
     ["Patch review", <SpecChip key="pr" s={r.patch_review} />],

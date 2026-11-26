@@ -82,6 +82,21 @@ POC = obj({
     "kernel_config": arr(S),   # kernel-vm mode only: extra CONFIG_FOO=y options the bug needs
 })
 
+AI_VALIDATE = obj({
+    # confirmed / refuted are final; needs_poc = run the PoC below in the sandbox and show me the output
+    "verdict": enum("confirmed", "refuted", "inconclusive", "needs_poc"),
+    "confidence": enum("high", "medium", "low"),
+    "reasoning": S,
+    "evidence": arr(obj({"file": S, "line": NI, "note": S})),
+    "exploit_scenario": S,
+    "poc": obj({
+        "files": arr(obj({"path": S, "content": S})),
+        "build_cmd": S,
+        "run_cmd": S,
+        "expected_evidence": S,   # what in the output proves the effect
+    }),
+})
+
 TRIAGE = obj({
     "impact_class": enum("memory-write", "memory-read", "use-after-free", "double-free", "type-confusion",
                          "uninitialized-leak", "info-leak", "dos-only", "logic", "not-security"),

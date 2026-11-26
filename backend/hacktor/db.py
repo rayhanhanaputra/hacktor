@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS findings (
     bug_class TEXT, description TEXT, attacker_input TEXT, preconditions TEXT,
     confidence TEXT, severity TEXT,
     cvss REAL, cvss_vector TEXT, privilege TEXT,
-    -- candidate|screened_out|kept_static|kept|reproduced|not_reproduced|duplicate
+    -- candidate|screened_out|kept_static|kept|reproduced|not_reproduced|duplicate|ai_confirmed|ai_refuted
     status TEXT NOT NULL DEFAULT 'candidate',
     screen_reason TEXT,
     poc TEXT,                 -- JSON: files, build, run
@@ -85,7 +85,7 @@ CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
 MIGRATIONS = {  # table -> {column: type}; added if an older DB lacks them
     "findings": {"cvss": "REAL", "cvss_vector": "TEXT", "privilege": "TEXT", "found_by": "TEXT",
                  "screened_by": "TEXT", "patch_review": "TEXT", "evidence": "TEXT", "triage": "TEXT",
-                 "revalidation": "TEXT", "validation_mode": "TEXT"},
+                 "revalidation": "TEXT", "validation_mode": "TEXT", "ai_validation": "TEXT"},
     "targets": {"analysis": "TEXT"},
 }
 

@@ -20,7 +20,7 @@ export default function OverviewView() {
   const vulns = usePoll<FindingRow[]>("/findings", 8000).data;
   const runs = usePoll<Run[]>("/runs", 5000).data;
   const top = (vulns ?? [])
-    .filter((f) => ["reproduced", "kept", "kept_static"].includes(f.status))
+    .filter((f) => ["reproduced", "ai_confirmed", "kept", "kept_static"].includes(f.status))
     .sort((a, b) => (b.cvss ?? 0) - (a.cvss ?? 0))
     .slice(0, 6);
   const sevMax = Math.max(1, ...SEVS.map(([k]) => stats?.by_severity[k] ?? 0));

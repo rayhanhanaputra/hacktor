@@ -96,7 +96,7 @@ export type Target = {
 export type Spec = { engine: "claude" | "codex" | "gateway"; model: string | null; effort: string | null };
 export type Routing = {
   scout: Spec; analyst: Spec[]; screen: Spec | "cross"; validate: Spec; patch: Spec; patch_review: Spec | "cross" | null;
-  triage: Spec | "cross" | null;
+  triage: Spec | "cross" | null; ai_validate?: Spec | "cross" | null;
 };
 export type Health = {
   engines: Record<string, boolean>;
@@ -110,7 +110,7 @@ export type Health = {
 };
 export type RunConfig = {
   preset: string; routing: Routing | null; validate_gateway: boolean; gateway_model: string | null; include_paths: string[]; exclude_globs: string[]; extensions: string[];
-  max_targets: number; max_validate: number; max_patch: number; scout_batch_size: number; max_scout_files: number;
+  max_targets: number; max_validate: number; max_patch: number; max_ai_validate: number; scout_batch_size: number; max_scout_files: number;
   concurrency: number; validate_attempts: number; validate_timeout_s: number; sandbox_run_timeout_s: number;
   agent_timeout_s: number; agent_retries: number; per_call_budget_usd: number; run_budget_usd: number; keep_clone: boolean;
   sandbox_image: string; sandbox_memory: string; sandbox_cpus: string; ref: string | null; sandbox_runtime: string;
@@ -174,6 +174,7 @@ export type Finding = FindingRow & {
   patch_review: { poc_rerun?: string; poc_rerun_tail?: string; error?: string;
     review?: { verdict?: string; issues?: string[]; bypasses?: string[]; missed_variants?: string[]; by?: string; error?: string } } | null;
   review_notes: string | null;
+  ai_validation: AiValidation | null;
   run: { id: number; repo_url: string; commit_sha: string | null };
 };
 export type Stats = {
@@ -194,5 +195,11 @@ export function useDebounced<T>(value: T, ms = 300): T {
 
 export type Page<T> = { items: T[]; total: number; page: number; page_size: number };
 export type RunPage = Page<Run> & { counts: Record<"all" | "active" | "done" | "failed" | "cancelled", number> };
-export type FindingStats = { total: number; reproduced: number; patched: number; unpatched: number; triage: number; both: number };
+export type FindingStats = { total: number; reproduced: number; patched: number; unpatched: number; triage: number; both: number; ai_confirmed: number };
+export type AiValidation = {
+  verdict: "confirmed" | "refuted" | "inconclusive" | "error"; confidence?: string | null; reasoning?: string | null;
+  evidence?: { file: string; line: number | null; note: string }[] | null; exploit_scenario?: string | null; by?: string;
+  rounds?: { round: number; build_cmd: string; run_cmd: string; expected_evidence: string; output_tail: string }[];
+  poc?: { files: { path: string; content: string }[]; build_cmd: string; run_cmd: string; expected_evidence: string } | null;
+};
 export type FindingPage = Page<FindingRow> & { counts: Record<"open" | "reproduced" | "review" | "all", number>; stats: FindingStats };

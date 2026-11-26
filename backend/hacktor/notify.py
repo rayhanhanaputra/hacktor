@@ -71,7 +71,7 @@ def run_finished(run_id: int) -> None:
         cost = db.run_cost(run_id)
         repo = r["repo_url"].replace("https://github.com/", "")
         lines = [f"hacktor: audit #{run_id} of {repo} {r['status']}",
-                 f"reproduced {c.get('reproduced', 0)}, needs manual validation {c.get('kept_static', 0) + c.get('kept', 0)}, "
+                 f"reproduced {c.get('reproduced', 0)}, AI-validated {c.get('ai_confirmed', 0)}, needs manual validation {c.get('kept_static', 0) + c.get('kept', 0)}, "
                  f"not reproduced {c.get('not_reproduced', 0)}, cost ${cost:.2f}"]
         if r["error"]:
             lines.append(f"note: {r['error'][:300]}")
@@ -82,7 +82,7 @@ def run_finished(run_id: int) -> None:
         pass
 
 
-def reproduced(finding_id: int) -> None:
+def reproduced(finding_id: int, how: str = "reproduced") -> None:
     try:
         n = settings.load().notify
         if not n.on_reproduced or not n.enabled():
@@ -92,7 +92,7 @@ def reproduced(finding_id: int) -> None:
         if not f:
             return
         repo = f["repo_url"].replace("https://github.com/", "")
-        text = (f"hacktor: reproduced [{f['severity'] or 'unrated'}] {f['title']}\n"
+        text = (f"hacktor: {how} [{f['severity'] or 'unrated'}] {f['title']}\n"
                 f"{repo}: {f['file']}{' in ' + f['function'] + '()' if f['function'] else ''}\n"
                 + _link(f"/findings/{f['id']}"))
         _send(text, "reproduced", {"run_id": f["run_id"], "finding_id": f["id"], "repo": repo,

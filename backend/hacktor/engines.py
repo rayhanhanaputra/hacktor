@@ -213,24 +213,38 @@ def _gateway(spec: EngineSpec, run_id: int, stage: str, prompt_text: str, schema
         *blocks,
         f"Reply with only a JSON object matching this schema:\n{json.dumps(schema)}",
     ])
+    messages = [{"role": "system", "content": GUARD}, {"role": "user", "content": instruction}]
     start = time.time()
-    result = gateway_request(gw, settings.gateway_key(), "/chat/completions", {
-        "model": model,
-        "messages": [{"role": "system", "content": GUARD}, {"role": "user", "content": instruction}],
-        "stream": True, "stream_options": {"include_usage": True},
-    }, timeout_s)
-    elapsed = time.time() - start
-    usage = result.get("usage") or {}
-    db.add_cost(run_id, stage, "gateway", 0.0, elapsed,
-                input_tokens=int(usage.get("prompt_tokens") or 0),
-                output_tokens=int(usage.get("completion_tokens") or 0))
-    choices = result.get("choices") or []
-    if not choices:
-        raise EngineError("gateway returned no choices")
-    message = choices[0].get("message") or {}
-    if message.get("refusal"):
-        raise EngineRefused(f"gateway model declined the {stage} request")
-    return AgentResult(_parse_json(message.get("content"), "gateway"), "gateway", 0.0, elapsed)
+    deadline = start + timeout_s
+    for repair in (False, True):
+        t0 = time.time()
+        result = gateway_request(gw, settings.gateway_key(), "/chat/completions", {
+            "model": model, "messages": messages, "stream": True, "stream_options": {"include_usage": True},
+        }, max(30, int(deadline - time.time())))
+        usage = result.get("usage") or {}
+        db.add_cost(run_id, stage, "gateway", 0.0, time.time() - t0,
+                    input_tokens=int(usage.get("prompt_tokens") or 0),
+                    output_tokens=int(usage.get("completion_tokens") or 0))
+        choices = result.get("choices") or []
+        if not choices:
+            raise EngineError("gateway returned no choices")
+        message = choices[0].get("message") or {}
+        if message.get("refusal"):
+            raise EngineRefused(f"gateway model declined the {stage} request")
+        content = message.get("content") or ""
+        try:
+            data, problems = conform(_parse_json(content, "gateway"), schema)
+        except EngineError as e:
+            data, problems = None, [str(e)[:300]]
+        if not problems:
+            break
+        if repair or time.time() >= deadline:
+            raise EngineError(f"gateway: answer does not match the schema: {'; '.join(problems[:5])}")
+        # one repair round: show the model exactly what was wrong
+        messages += [{"role": "assistant", "content": content[:20000] or "(empty)"},
+                     {"role": "user", "content": "Your answer did not match the required JSON schema: "
+                      + "; ".join(problems[:20]) + ". Reply with only the corrected JSON object."}]
+    return AgentResult(data, "gateway", 0.0, time.time() - start)
 
 
 def ask(
@@ -386,9 +400,78 @@ def _parse_json(raw: Any, who: str) -> Any:
     if not isinstance(raw, str):
         raise EngineError(f"{who}: no structured output")
     s = raw.strip()
+    if not s:
+        raise EngineError(f"{who}: the model returned an empty answer")
     if s.startswith("```"):
         s = s.split("\n", 1)[1].rsplit("```", 1)[0]
     try:
         return json.loads(s)
     except json.JSONDecodeError as e:
+        # chat models sometimes wrap the object in prose: take the outermost {...}
+        i, j = s.find("{"), s.rfind("}")
+        if 0 <= i < j:
+            try:
+                return json.loads(s[i:j + 1])
+            except json.JSONDecodeError:
+                pass
         raise EngineError(f"{who}: final message was not JSON: {s[-400:]}") from e
+
+
+def conform(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]:
+    """Check (and lightly repair) model output against one of our strict schemas. CLI engines
+    enforce the schema themselves; the gateway does not, so its answers go through this.
+    Repairs: missing nullable field -> null, enum case, numbers sent as strings.
+    Returns (value, problems); problems are what a retry has to fix."""
+    types = schema.get("type")
+    types = types if isinstance(types, list) else [types] if types else []
+    if value is None:
+        return (None, []) if "null" in types or not types else (None, [f"{path} is null"])
+    if "enum" in schema:
+        if isinstance(value, str):
+            hit = next((e for e in schema["enum"] if e.lower() == value.strip().lower()), None)
+            if hit is not None:
+                return hit, []
+        return value, [f"{path} must be one of {schema['enum']}, got {str(value)[:40]!r}"]
+    if "object" in types:
+        if not isinstance(value, dict):
+            return value, [f"{path} must be an object"]
+        out, problems = {}, []
+        for k, sub in schema.get("properties", {}).items():
+            if k not in value:
+                st = sub.get("type")
+                if (isinstance(st, list) and "null" in st) or st == "null":
+                    out[k] = None
+                else:
+                    problems.append(f"{path}.{k} is missing")
+                continue
+            out[k], p = conform(value[k], sub, f"{path}.{k}")
+            problems += p
+        return out, problems
+    if "array" in types:
+        if not isinstance(value, list):
+            return value, [f"{path} must be an array"]
+        out, problems = [], []
+        for i, item in enumerate(value):
+            v, p = conform(item, schema.get("items", {}), f"{path}[{i}]")
+            out.append(v)
+            problems += p
+        return out, problems
+    if "integer" in types or "number" in types:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            try:
+                value = float(value) if "number" in types else int(str(value).strip())
+            except (TypeError, ValueError):
+                return value, [f"{path} must be a number"]
+        if "integer" in types and "number" not in types:
+            value = int(value)
+        return value, []
+    if "boolean" in types:
+        if isinstance(value, bool):
+            return value, []
+        if str(value).strip().lower() in ("true", "false"):
+            return str(value).strip().lower() == "true", []
+        return value, [f"{path} must be true or false"]
+    if "string" in types:
+        return (value, []) if isinstance(value, str) else (str(value) if isinstance(value, (int, float)) else value,
+                                                          [] if isinstance(value, (int, float)) else [f"{path} must be a string"])
+    return value, []

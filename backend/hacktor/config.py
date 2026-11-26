@@ -49,6 +49,9 @@ class Routing(BaseModel):
     patch_review: EngineSpec | Literal["cross"] | None
     # post-reproduction exploitability triage ("cross" = not the engine that wrote the PoC)
     triage: EngineSpec | Literal["cross"] | None = "cross"
+    # AI validator for every finding the sandbox can't decide (non-crash bugs, privilege-gated,
+    # over the PoC limit, no Docker). "cross" = not the engine that found it. None = manual.
+    ai_validate: EngineSpec | Literal["cross"] | None = "cross"
 
     @field_validator("analyst")
     @classmethod
@@ -80,6 +83,7 @@ PRESETS: dict[str, Routing] = {
         patch=EngineSpec(engine="claude", model="sonnet"),
         patch_review=EngineSpec(engine="claude", model="opus"),
         triage=EngineSpec(engine="claude", model="opus"),
+        ai_validate=EngineSpec(engine="claude", model="opus"),
     ),
     "codex-only": Routing(
         scout=EngineSpec(engine="codex", effort="low"),
@@ -89,6 +93,7 @@ PRESETS: dict[str, Routing] = {
         patch=EngineSpec(engine="codex"),
         patch_review=EngineSpec(engine="codex", effort="high"),
         triage=EngineSpec(engine="codex", effort="high"),
+        ai_validate=EngineSpec(engine="codex", effort="high"),
     ),
     # Single analyst, no patch review: for quick smoke runs.
     "cheap": Routing(
@@ -99,6 +104,7 @@ PRESETS: dict[str, Routing] = {
         patch=EngineSpec(engine="claude", model="sonnet"),
         patch_review=None,
         triage=None,
+        ai_validate=EngineSpec(engine="claude", model="sonnet"),
     ),
 }
 
@@ -190,6 +196,7 @@ class RunConfig(BaseModel):
     max_targets: int = Field(25, ge=1, le=1000)           # targets handed to analysts
     max_validate: int = Field(15, ge=0, le=1000)          # candidates that get sandbox validation
     max_patch: int = Field(10, ge=0, le=1000)
+    max_ai_validate: int = Field(30, ge=0, le=1000)    # findings the AI validator judges (sandbox couldn't decide)
 
     # --- agent loop limits (the "give-up conditions") ------------------------
     concurrency: int = Field(4, ge=1, le=32)
@@ -224,14 +231,14 @@ class RunConfig(BaseModel):
 
     def uses_codex(self) -> bool:
         r = self.resolved_routing()
-        specs = [r.scout, *r.analyst, r.validate, r.patch] + [x for x in (r.screen, r.patch_review, r.triage)
+        specs = [r.scout, *r.analyst, r.validate, r.patch] + [x for x in (r.screen, r.patch_review, r.triage, r.ai_validate)
                                                                if isinstance(x, EngineSpec)]
-        cross = any(x == "cross" for x in (r.screen, r.patch_review, r.triage))
+        cross = any(x == "cross" for x in (r.screen, r.patch_review, r.triage, r.ai_validate))
         return any(s.engine == "codex" for s in specs) or cross  # "cross" judges with the other engine
 
     def uses_gateway(self) -> bool:
         r = self.resolved_routing()
-        specs = [r.scout, *r.analyst, r.validate, r.patch, r.screen, r.patch_review, r.triage]
+        specs = [r.scout, *r.analyst, r.validate, r.patch, r.screen, r.patch_review, r.triage, r.ai_validate]
         return any(isinstance(s, EngineSpec) and s.engine == "gateway" for s in specs)
 
     def resolved_routing(self) -> Routing:

@@ -194,7 +194,7 @@ def run(run_id: int) -> None:
                        f"the ${cfg.run_budget_usd:.0f} audit budget; only Claude spend is.", "warn")
     stages: list[tuple[str, Callable[[Ctx], None]]] = [
         ("clone", stage_clone), ("scout", stage_scout), ("analyst", stage_analyst),
-        ("screen", stage_screen), ("validate", stage_validate), ("dedup", stage_dedup),
+        ("screen", stage_screen), ("validate", stage_validate), ("ai_validate", stage_ai_validate), ("dedup", stage_dedup),
         ("triage", stage_triage), ("patch", stage_patch),
     ]
     try:
@@ -343,6 +343,10 @@ def stage_analyst(ctx: Ctx) -> None:
         with lock:
             for s, cands in results:
                 for c in cands:
+                    c, problems = engines.conform(c, schemas.ANALYST["properties"]["candidates"]["items"])
+                    if problems or not c.get("file"):  # one malformed candidate must not sink the audit
+                        ctx.log("analyst", f"{t['path']} [{s.engine}]: skipped a malformed candidate ({'; '.join(problems[:3]) or 'no file'})", "warn")
+                        continue
                     n += 1
                     all_cands.append({**c, "file": _rel(c["file"]), "found_by": {s.engine}, "target_id": t["id"]})
         db.update("targets", t["id"], status="analyzed" if results else "failed", analysis=analysis)
@@ -444,7 +448,7 @@ def stage_validate(ctx: Ctx) -> None:
     if not image_ready:
         img = ctx.cfg.kernel_image if ctx.mode == "kernel-vm" else ctx.cfg.sandbox_image
         why = info if not ok else f"image {img} not built (Settings → Sandbox, or the Dashboard checklist)"
-        ctx.log("validate", f"SKIPPED ({ctx.mode}): sandbox unavailable: {why}. Kept findings stay unvalidated.", "warn")
+        ctx.log("validate", f"SKIPPED ({ctx.mode}): sandbox unavailable: {why}. The AI validator judges kept findings instead.", "warn")
         return
 
     kept = db.rows("SELECT * FROM findings WHERE run_id=? AND status='kept'", (ctx.run_id,))
@@ -454,15 +458,98 @@ def stage_validate(ctx: Ctx) -> None:
     gated = [f for f in kept if f.get("privilege") and f["privilege"] not in allowed]
     for f in gated:
         db.update("findings", f["id"], status="kept_static", validation_log=[{
-            "attempt": 0, "verdict": f"not auto-validated: requires a {f['privilege']} attacker "
-                                     "(only low-privilege-reachable bugs are validated automatically)"}])
+            "attempt": 0, "verdict": f"not crash-validated: requires a {f['privilege']} attacker "
+                                     "(the crash sandbox only takes low-privilege-reachable bugs; the AI validator judges it)"}])
     kept = [f for f in kept if f not in gated]
     kept.sort(key=lambda f: (SEV_RANK.get(f["severity"], 5), CONF_RANK.get(f["confidence"], 3),
                              0 if "+" in (f["found_by"] or "") else 1))
     todo = kept[: ctx.cfg.max_validate]
     ctx.log("validate", f"mode {ctx.mode}: validating {len(todo)} of {len(kept)} kept findings with "
-            f"{spec_label(ctx.routing.validate)}" + (f"; {len(gated)} need a privileged attacker → manual" if gated else ""))
+            f"{spec_label(ctx.routing.validate)}" + (f"; {len(gated)} need a privileged attacker → AI validator" if gated else ""))
     ctx.pmap("validate", lambda f: _validate_one(ctx, f, prof), todo)
+
+
+# ========================================================================= AI validate
+AI_POC_ROUNDS = 2
+
+
+def stage_ai_validate(ctx: Ctx) -> None:
+    """Every finding the crash sandbox could not decide gets an independent AI verdict (with an
+    optional sandbox PoC that shows the effect), so only genuinely unclear ones reach a human
+    as "needs manual validation". Humans still review everything at the end."""
+    route = ctx.routing.ai_validate
+    todo = db.rows("SELECT * FROM findings WHERE run_id=? AND status IN ('kept_static','kept')", (ctx.run_id,))
+    if not todo:
+        return
+    if route is None:
+        ctx.log("ai_validate", f"AI validator is off in the routing: {len(todo)} finding(s) stay for manual validation")
+        return
+    todo.sort(key=lambda f: (SEV_RANK.get(f["severity"], 5), CONF_RANK.get(f["confidence"], 3)))
+    if len(todo) > ctx.cfg.max_ai_validate:
+        ctx.log("ai_validate", f"{len(todo) - ctx.cfg.max_ai_validate} finding(s) over the AI validation limit stay manual", "warn")
+    todo = todo[: ctx.cfg.max_ai_validate]
+    ok, _ = sandbox.docker_ok()
+    can_run = ok and ctx.mode != "kernel-vm" and sandbox.image_ok(ctx.cfg.sandbox_image)
+    ctx.log("ai_validate", f"AI-validating {len(todo)} finding(s) the sandbox could not decide"
+            + ("" if can_run else " (sandbox unavailable: reasoning only, no PoC runs)"))
+    ctx.pmap("ai_validate", lambda f: _ai_validate_one(ctx, f, route, can_run), todo)
+
+
+def _why_not_sandboxed(f: dict) -> str:
+    log = f.get("validation_log")
+    try:
+        last = (json.loads(log) if isinstance(log, str) else log or [])[-1].get("verdict")
+    except (IndexError, AttributeError, TypeError, json.JSONDecodeError):
+        last = None
+    if f["status"] == "kept":
+        return last or "over the PoC limit, or the sandbox was unavailable"
+    return last or "not demonstrable as a crash (screener: not sanitizer/panic/exception detectable)"
+
+
+def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
+    spec = cross_of(f["found_by"], ctx.routing.analyst) if route == "cross" else route
+    rounds: list[dict] = []
+    d: dict = {}
+    for n in range(AI_POC_ROUNDS + 1):
+        last = n == AI_POC_ROUNDS or not can_run
+        note = ("PoC rounds left: none. Give a final verdict (confirmed / refuted / inconclusive)." if last
+                else f"PoC rounds left: {AI_POC_ROUNDS - n}.")
+        p = engines.prompt("ai_validate", finding=_finding_brief(f), why=_why_not_sandboxed(f),
+                           rounds=(json.dumps(rounds, indent=1) if rounds else "none yet") + "\n\n" + note)
+        try:
+            res = ctx.ask("ai_validate", spec, p, schemas.AI_VALIDATE, f"f{f['id']}-r{n}", context=_ctx_of(f))
+        except (Cancelled, BudgetExceeded):
+            raise
+        except engines.EngineError as e:
+            ctx.log("ai_validate", f"#{f['id']}: validator failed ({str(e)[:200]}); stays for manual validation", "warn")
+            db.update("findings", f["id"], status="kept_static",
+                      ai_validation={"verdict": "error", "reasoning": str(e)[:500], "by": spec.engine, "rounds": rounds})
+            return
+        d = res.data
+        if d["verdict"] != "needs_poc" or last or not d["poc"]["files"]:
+            break
+        adir = ctx.work / "ai-poc" / f"f{f['id']}" / f"round-{n + 1}"
+        try:
+            _write_poc(adir, d["poc"]["files"])
+            sr = sandbox.run(ctx.cfg, ctx.repo, adir, d["poc"]["build_cmd"], d["poc"]["run_cmd"], run_id=ctx.run_id)
+            out = sr.output[-6000:] + ("\n[[TIMED OUT]]" if sr.timed_out else "")
+        except ValueError as e:
+            out = f"PoC rejected: {e}"
+        rounds.append({"round": n + 1, "build_cmd": d["poc"]["build_cmd"], "run_cmd": d["poc"]["run_cmd"],
+                       "expected_evidence": d["poc"]["expected_evidence"], "output_tail": out})
+        ctx.log("ai_validate", f"#{f['id']}: PoC round {n + 1} ran in the sandbox")
+    verdict = d.get("verdict", "inconclusive")
+    if verdict == "needs_poc":
+        verdict = "inconclusive"
+    status = {"confirmed": "ai_confirmed", "refuted": "ai_refuted"}.get(verdict, "kept_static")
+    db.update("findings", f["id"], status=status, ai_validation={
+        "verdict": verdict, "confidence": d.get("confidence"), "reasoning": d.get("reasoning"),
+        "evidence": d.get("evidence"), "exploit_scenario": d.get("exploit_scenario"), "by": res.engine,
+        "rounds": rounds, "poc": d.get("poc") if rounds else None})
+    ctx.log("ai_validate", f"#{f['id']}: {verdict} ({d.get('confidence')}) by {spec_label(spec)}"
+            + (f" after {len(rounds)} sandbox PoC round(s)" if rounds else ""))
+    if status == "ai_confirmed":
+        notify.reproduced(f["id"], "AI-validated")
 
 
 def _write_poc(dirp: Path, files: list[dict]) -> None:
@@ -519,14 +606,14 @@ def _validate_one(ctx: Ctx, f: dict, prof: dict) -> None:
         except engines.EngineRefused as e:
             attempts.append({"attempt": n, "verdict": f"engine declined to write a PoC: {str(e)[:300]}"})
             db.update("findings", f["id"], status="kept_static", validation_log=attempts)
-            ctx.log("validate", f"#{f['id']}: the engine declined to write a PoC; moved to manual validation", "warn")
+            ctx.log("validate", f"#{f['id']}: the engine declined to write a PoC; handed to the AI validator", "warn")
             return
         except (Cancelled, BudgetExceeded):
             raise
         except engines.EngineError as e:
             attempts.append({"attempt": n, "verdict": f"engine error: {str(e)[:300]}"})
             db.update("findings", f["id"], status="kept_static", validation_log=attempts)
-            ctx.log("validate", f"#{f['id']}: PoC agent failed ({str(e)[:200]}); moved to manual validation", "warn")
+            ctx.log("validate", f"#{f['id']}: PoC agent failed ({str(e)[:200]}); handed to the AI validator", "warn")
             return
         if d["give_up"]:
             attempts.append({"attempt": n, "verdict": "agent gave up", "notes": d["notes"]})

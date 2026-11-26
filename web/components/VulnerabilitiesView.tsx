@@ -23,6 +23,7 @@ export default function VulnerabilitiesView() {
         <Stat k="Patch available" v={s?.patched} s="verified against PoC" dot="var(--good)" />
         <Stat k="No patch yet" v={s?.unpatched} s="reproduced, unfixed" />
         <Stat k="In triage" v={s?.triage} s="awaiting PoC / manual" dot="var(--sev-medium)" />
+        <Stat k="AI-validated" v={s?.ai_confirmed} s="confirmed by the AI validator" dot="var(--sev-high)" />
         <Stat k="Found by both" v={s?.both} s="claude + codex agree" />
       </div>
       <div className="card">

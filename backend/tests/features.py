@@ -178,6 +178,7 @@ ok(st.max_parallel_runs == 3 and st.defaults.max_targets == 77 and st.defaults.c
 class GatewayHandler(BaseHTTPRequestHandler):
     seen = []
     sse = False
+    queue = []  # non-streamed answers to send before the default one
 
     def do_GET(self):
         self.seen.append((self.path, self.headers.get("Authorization")))
@@ -199,7 +200,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
             return
-        payload = {"choices": [{"message": {"content": '{"give_up":true}'}}],
+        content = GatewayHandler.queue.pop(0) if GatewayHandler.queue else '{"give_up":true}'
+        payload = {"choices": [{"message": {"content": content}}],
                    "usage": {"prompt_tokens": 11, "completion_tokens": 3}}
         self.send_response(200)
         self.end_headers()
@@ -231,6 +233,27 @@ ok(gateway_result.data["give_up"] and GatewayHandler.seen[-1][2]["model"] == "cx
 engines.ask(EngineSpec(engine="gateway", model="kr/other-model"), stage="screen", prompt_text="Screen", context=[], **gw_kw)
 ok(GatewayHandler.seen[-1][2]["model"] == "kr/other-model", "per-stage gateway model overrides the default")
 ok(GatewayHandler.seen[-1][2].get("stream") is True, "gateway requests a streamed response")
+from hacktor import schemas  # noqa: E402
+cand_schema = schemas.ANALYST["properties"]["candidates"]["items"]
+fixed, probs = engines.conform({"title": "t", "file": "a.c", "line": "12", "bug_class": "uaf", "description": "d", "violated_invariant": "",
+                                "source": "", "control": "", "sink": "", "impact": "", "attacker_input": "", "preconditions": "",
+                                "counterevidence": "", "proof_gaps": "", "confidence": "High"}, cand_schema)
+ok(not probs and fixed["line"] == 12 and fixed["function"] is None and fixed["cwe"] is None and fixed["confidence"] == "high",
+   f"schema check repairs small gaps (nullable -> null, '12' -> 12, enum case) {probs}")
+ok(any("bug_class is missing" in p for p in engines.conform({"title": "t"}, cand_schema)[1]), "schema check reports a missing required field")
+ok(engines._parse_json('Sure! Here it is:\n{"give_up": true}\nHope that helps.', "g") == {"give_up": True}, "JSON wrapped in prose is extracted")
+GatewayHandler.queue = ['{"verdict": "keep"}']  # missing "give_up": the gateway gets one repair round
+before = len(GatewayHandler.seen)
+rep = engines.ask(EngineSpec(engine="gateway"), stage="screen", prompt_text="Screen", context=[],
+                  **{**gw_kw, "schema": schemas.obj({"give_up": schemas.B})})
+ok(rep.data == {"give_up": True} and len(GatewayHandler.seen) - before == 2 and "did not match the required JSON schema" in GatewayHandler.seen[-1][2]["messages"][-1]["content"],
+   "a schema mismatch triggers one repair round with the problems listed")
+GatewayHandler.queue = ["", ""]
+try:
+    engines.ask(EngineSpec(engine="gateway"), stage="screen", prompt_text="Screen", context=[], **{**gw_kw, "schema": schemas.obj({"give_up": schemas.B})})
+    ok(False, "a still-invalid answer after the repair round is an engine error (retried by the pipeline)")
+except engines.EngineError as e:
+    ok("empty answer" in str(e), f"a still-invalid answer after the repair round is an engine error ({str(e)[:80]})")
 GatewayHandler.sse = True
 sse_run = new_run()
 sse_res = engines.ask(EngineSpec(engine="gateway"), stage="validate", prompt_text="PoC", context=[], **{**gw_kw, "run_id": sse_run})
@@ -426,5 +449,46 @@ ok(sandbox.detect(R + "/src/a.c:10:5: runtime error: signed integer overflow\n")
 ok(sandbox.detect('Poc.java:3: error\nException in thread "main" java.lang.X\n\tat a.b(C.java:1)\n[[RUN]]\nok\n')[0] is None,
    "exceptions in build output are not a reproduction")
 ok(sandbox.signature(jv[0], jv[1]).startswith("ArrayIndexOutOfBoundsException|"), "dedup key uses the exception type")
+
+# ---------------------------------------------------------------- AI validator
+def _ai_finding(rid, status, title):
+    return db.execute("INSERT INTO findings(run_id,title,file,line,function,bug_class,status,severity,confidence,found_by,description,created_at) "
+                      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (rid, title, "app/db.py", 10, "find_user", "sqli", status, "high", "high",
+                                                           "claude", "d", time.time()))
+air = new_run()
+f_conf, f_ref, f_inc, f_done = (_ai_finding(air, s, n) for s, n in
+                                (("kept_static", "conf"), ("kept", "ref"), ("kept_static", "inc"), ("reproduced", "done")))
+calls, plans = [], {"conf": ["needs_poc", "confirmed"], "ref": ["refuted"], "inc": ["needs_poc", "needs_poc", "needs_poc"]}
+poc = {"files": [{"path": "poc.py", "content": "print(1)"}], "build_cmd": "true", "run_cmd": "python3 poc.py", "expected_evidence": "payload in query"}
+no_poc = {"files": [], "build_cmd": "", "run_cmd": "", "expected_evidence": ""}
+
+
+def fake_ai(spec, **kw):
+    title = next(n for n in plans if f'"title": "{n}"' in kw["prompt_text"])
+    calls.append((title, spec.engine, kw["stage"], "rounds left: none" in kw["prompt_text"]))
+    v = plans[title].pop(0)
+    return engines.AgentResult(data={"verdict": v, "confidence": "high", "reasoning": "r", "evidence": [{"file": "app/db.py", "line": 10, "note": "sink"}],
+                                     "exploit_scenario": "s", "poc": poc if v == "needs_poc" else no_poc}, engine=spec.engine, cost_usd=0, seconds=0)
+
+
+ran = []
+saved = (engines.ask, sandbox.docker_ok, sandbox.image_ok, sandbox.run)
+engines.ask = fake_ai
+sandbox.docker_ok = lambda: (True, "test")
+sandbox.image_ok = lambda img: True
+sandbox.run = lambda cfg, repo, d, b, r, **kw: ran.append(r) or sandbox.SandboxResult(True, 0, "[[RUN]]\nSELECT * FROM u WHERE n='' OR 1=1", None, [])
+try:
+    pipeline.stage_ai_validate(ctx_for(air))
+finally:
+    engines.ask, sandbox.docker_ok, sandbox.image_ok, sandbox.run = saved
+st = {r["title"]: r for r in db.rows("SELECT title, status, ai_validation FROM findings WHERE run_id=?", (air,))}
+ok(st["conf"]["status"] == "ai_confirmed" and json.loads(st["conf"]["ai_validation"])["rounds"][0]["output_tail"].endswith("1=1"),
+   "AI validator confirms after a sandbox PoC round, output kept as evidence")
+ok(st["ref"]["status"] == "ai_refuted", "AI validator refutes (kept findings without a sandbox verdict too)")
+ok(st["inc"]["status"] == "kept_static" and json.loads(st["inc"]["ai_validation"])["verdict"] == "inconclusive",
+   "no final verdict after the last PoC round -> inconclusive, stays for a human")
+ok(st["done"]["status"] == "reproduced" and all(c[0] != "done" for c in calls), "sandbox-decided findings are not AI-validated")
+ok(all(c[1] == "codex" and c[2] == "ai_validate" for c in calls), "cross routing: the engine that did not find it validates")
+ok(len(ran) == 3 and [c[3] for c in calls if c[0] == "inc"] == [False, False, True], "PoC rounds are bounded and the last asks for a final verdict")
 
 sys.exit(1 if FAILED else 0)
