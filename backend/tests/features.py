@@ -256,4 +256,44 @@ with TestClient(api.app) as c:
     c.delete("/api/engines/claude/token", headers=H_)
     ok(engine_auth.claude_env() == {}, "token removed")
 
+# ---------------------------------------------------------------- sign-in flows with fake CLIs
+import tempfile as _tf  # noqa: E402
+fake_bin = Path(_tf.mkdtemp())
+(fake_bin / "claude").write_text("""#!/bin/bash
+echo "Opening browser to sign in…"
+echo "If the browser didn't open, visit:"
+printf '\\e]8;;https://claude.ai/oauth/authorize?code=true&state=abc\\e\\\\https://claude.ai/oauth/authorize?code=true&state=abc\\e]8;;\\e\\\\\\n'
+printf 'Paste code here if prompted > '
+read code
+[ "$code" = "good-code-1234#state" ] && { echo "Login successful."; exit 0; }
+echo "Invalid code"; exit 1
+""")
+(fake_bin / "codex").write_text("""#!/bin/bash
+echo "1. Open this link in your browser"
+printf '   \\e[94mhttps://auth.openai.com/codex/device\\e[0m\\n'
+printf '2. Enter this one-time code\\n   \\e[94m3VJR-1YM8I\\e[0m\\n'
+sleep 1; exit 0
+""")
+for f in ("claude", "codex"):
+    os.chmod(fake_bin / f, 0o755)
+os.environ["PATH"] = f"{fake_bin}:{os.environ['PATH']}"
+
+st1 = engine_auth.FLOWS["claude"].start()
+ok(st1["state"] == "waiting" and st1["url"] == "https://claude.ai/oauth/authorize?code=true&state=abc",
+   f"claude subscription sign-in shows the claude.ai link ({st1['url']})")
+try:
+    engine_auth.FLOWS["claude"].submit("bad code with spaces")
+    ok(False, "malformed sign-in code rejected")
+except ValueError:
+    ok(True, "malformed sign-in code rejected")
+st2 = engine_auth.FLOWS["claude"].submit("good-code-1234#state")
+ok(st2["state"] == "done", f"pasting the code completes the sign-in ({st2['state']})")
+engine_auth.FLOWS["claude"].start()
+st3 = engine_auth.FLOWS["claude"].submit("wrong-code-9999")
+ok(st3["state"] == "failed" and "Invalid code" in (st3["output"] or ""), "a wrong code reports failure")
+st4 = engine_auth.FLOWS["codex"].start()
+ok(st4["url"] == "https://auth.openai.com/codex/device" and st4["code"] == "3VJR-1YM8I", f"codex device code parsed ({st4['code']})")
+time.sleep(1.5)
+ok(engine_auth.FLOWS["codex"].state()["state"] == "done", "codex flow finishes when the CLI exits 0")
+
 sys.exit(1 if FAILED else 0)

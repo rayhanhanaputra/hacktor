@@ -4,6 +4,8 @@ Claude: paste a long-lived token from `claude setup-token` (run on any machine w
         are logged in) or an Anthropic API key. It is stored in DATA_DIR/secrets (0600)
         and passed to every `claude` call as CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY.
         It is never sent back to the browser.
+        Or sign in with the Claude subscription: `claude auth login --claudeai` runs on the
+        server, the dashboard shows its claude.ai link, and you paste back the code it gives.
 Codex:  `codex login --device-auth` runs on the server; the dashboard shows its URL and
         one-time code, and you approve it in your own browser.
 """
@@ -24,7 +26,8 @@ from .config import DATA_DIR
 SECRETS = DATA_DIR / "secrets"
 CLAUDE_FILE = SECRETS / "claude.json"
 TOKEN_RE = re.compile(r"^sk-ant-[a-z]{2,8}[0-9]{0,4}-[A-Za-z0-9_-]{20,400}$")
-ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# CSI colour/cursor codes and OSC 8 hyperlinks (\x1b]8;;URL\x1b\\)
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 URL_RE = re.compile(r"https://\S+")
 CODE_RE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b")
 STATUS_TTL_S = 30
@@ -115,10 +118,111 @@ def claude_test() -> tuple[bool, str]:
     return True, f"Claude answered ({str(d.get('result')).strip()[:40]})"
 
 
-# ------------------------------------------------------------------ codex
-_login: dict[str, Any] = {"state": "idle", "url": None, "code": None, "output": "", "started": None}
-_proc: subprocess.Popen | None = None
+# ------------------------------------------------------------------ interactive sign-in flows
 LOGIN_TTL_S = 15 * 60
+CODE_IN_RE = re.compile(r"^[A-Za-z0-9_#.~=-]{8,1000}$")
+
+
+class _Flow:
+    """One CLI sign-in at a time per engine. The CLI prints a URL (and, for Codex, a one-time
+    code); for Claude the browser shows a code that the user pastes back, written to stdin."""
+
+    def __init__(self, cmd: list[str], needs_code: bool):
+        self.cmd, self.needs_code = cmd, needs_code
+        self.st: dict[str, Any] = {"state": "idle", "url": None, "code": None, "output": "", "started": None}
+        self.proc: subprocess.Popen | None = None
+
+    def _reader(self, p: subprocess.Popen) -> None:
+        assert p.stdout is not None
+        for line in p.stdout:
+            clean = ANSI.sub("", line)
+            with _lock:
+                self.st["output"] = (self.st["output"] + clean)[-4000:]
+                if not self.st["url"] and (m := URL_RE.search(clean)):
+                    self.st["url"] = m.group(0).rstrip(".,)")
+                if not self.needs_code and not self.st["code"] and (m := CODE_RE.search(clean)):
+                    self.st["code"] = m.group(0)
+        rc = p.wait()
+        with _lock:
+            if self.st["state"] in ("waiting", "verifying"):
+                self.st["state"] = "done" if rc == 0 else "failed"
+            if self.proc is p:
+                self.proc = None
+            _cache.clear()
+
+    def _watchdog(self, p: subprocess.Popen) -> None:
+        try:
+            p.wait(LOGIN_TTL_S)
+        except subprocess.TimeoutExpired:
+            with _lock:
+                self.st["state"] = "expired"
+            p.kill()
+
+    def start(self) -> dict[str, Any]:
+        exe = shutil.which(self.cmd[0])
+        if not exe:
+            raise RuntimeError(f"`{self.cmd[0]}` CLI not found on the server")
+        with _lock:
+            if self.proc is not None and self.proc.poll() is None:
+                return self.state_locked()
+            self.st.update(state="waiting", url=None, code=None, output="", started=time.time())
+            self.proc = subprocess.Popen(
+                [exe, *self.cmd[1:]], stdin=subprocess.PIPE if self.needs_code else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+                env={**os.environ, "BROWSER": "true", "NO_COLOR": "1"})  # never try to open a browser on the server
+            p = self.proc
+        threading.Thread(target=self._reader, args=(p,), daemon=True).start()
+        threading.Thread(target=self._watchdog, args=(p,), daemon=True).start()
+        for _ in range(150):  # the URL normally appears within a second or two
+            with _lock:
+                if (self.st["code"] if not self.needs_code else self.st["url"]) or self.st["state"] != "waiting":
+                    break
+            time.sleep(0.1)
+        return self.state()
+
+    def submit(self, code: str) -> dict[str, Any]:
+        code = code.strip()
+        if not CODE_IN_RE.match(code):
+            raise ValueError("that doesn't look like the code from the sign-in page")
+        with _lock:
+            p = self.proc
+            if p is None or p.poll() is not None or self.st["state"] != "waiting":
+                raise RuntimeError("no sign-in in progress; start again")
+            self.st["state"] = "verifying"
+        assert p.stdin is not None
+        p.stdin.write(code + "\n")
+        p.stdin.flush()
+        try:
+            p.wait(60)
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(0.3)  # let the reader record the exit
+        return self.state()
+
+    def state_locked(self) -> dict[str, Any]:
+        return {k: self.st[k] for k in ("state", "url", "code", "started")} | {
+            "needs_code": self.needs_code,
+            "output": self.st["output"][-1200:] if self.st["state"] == "failed" else None}
+
+    def state(self) -> dict[str, Any]:
+        with _lock:
+            return self.state_locked()
+
+    def cancel(self) -> dict[str, Any]:
+        with _lock:
+            p = self.proc
+            if self.st["state"] in ("waiting", "verifying"):
+                self.st["state"] = "idle"
+        if p is not None:
+            p.kill()
+        return self.state()
+
+
+FLOWS = {
+    # subscription (Pro/Max) sign-in; stores refreshable credentials in ~/.claude
+    "claude": _Flow(["claude", "auth", "login", "--claudeai"], needs_code=True),
+    "codex": _Flow(["codex", "login", "--device-auth"], needs_code=False),
+}
 
 
 def _codex_status() -> dict[str, Any]:
@@ -135,75 +239,11 @@ def _codex_status() -> dict[str, Any]:
     return out
 
 
-def _reader(p: subprocess.Popen) -> None:
-    global _proc
-    assert p.stdout is not None
-    for line in p.stdout:
-        clean = ANSI.sub("", line)
-        with _lock:
-            _login["output"] = (_login["output"] + clean)[-4000:]
-            if not _login["url"] and (m := URL_RE.search(clean)):
-                _login["url"] = m.group(0).rstrip(".,)")
-            if not _login["code"] and (m := CODE_RE.search(clean)):
-                _login["code"] = m.group(0)
-    rc = p.wait()
-    with _lock:
-        if _login["state"] == "waiting":
-            _login["state"] = "done" if rc == 0 else "failed"
-        _proc = None
-        _cache.clear()
-
-
-def _watchdog(p: subprocess.Popen) -> None:
-    try:
-        p.wait(LOGIN_TTL_S)
-    except subprocess.TimeoutExpired:
-        with _lock:
-            _login["state"] = "expired"
-        p.kill()
-
-
-def codex_login_start() -> dict[str, Any]:
-    global _proc
-    exe = shutil.which("codex")
-    if not exe:
-        raise RuntimeError("`codex` CLI not found on the server")
-    with _lock:
-        if _proc is not None and _proc.poll() is None:
-            return dict(_login)
-        _login.update(state="waiting", url=None, code=None, output="", started=time.time())
-        _proc = subprocess.Popen([exe, "login", "--device-auth"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        p = _proc
-    threading.Thread(target=_reader, args=(p,), daemon=True).start()
-    threading.Thread(target=_watchdog, args=(p,), daemon=True).start()
-    for _ in range(100):  # the code normally appears within a second or two
-        with _lock:
-            if _login["code"] or _login["state"] != "waiting":
-                break
-        time.sleep(0.1)
-    return codex_login_state()
-
-
-def codex_login_state() -> dict[str, Any]:
-    with _lock:
-        return {k: _login[k] for k in ("state", "url", "code", "started")} | {
-            "output": _login["output"][-1200:] if _login["state"] == "failed" else None}
-
-
-def codex_login_cancel() -> None:
-    with _lock:
-        p = _proc
-        if _login["state"] == "waiting":
-            _login["state"] = "idle"
-    if p is not None:
-        p.kill()
-
-
-def codex_logout() -> None:
-    exe = shutil.which("codex")
+def logout(engine: str) -> None:
+    cmd = {"claude": ["claude", "auth", "logout"], "codex": ["codex", "logout"]}[engine]
+    exe = shutil.which(cmd[0])
     if exe:
-        subprocess.run([exe, "logout"], capture_output=True, timeout=30)
+        subprocess.run([exe, *cmd[1:]], capture_output=True, timeout=30)
     _invalidate()
 
 
@@ -221,5 +261,6 @@ def status(fresh: bool = False) -> dict[str, Any]:
         with _lock:
             _cache[name] = (time.time(), v)
         out[name] = v
-    out["codex"]["login"] = codex_login_state()
+    for name, flow in FLOWS.items():
+        out[name]["login"] = flow.state()
     return out

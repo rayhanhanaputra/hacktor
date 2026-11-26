@@ -144,8 +144,8 @@ The FastAPI backend always binds to `127.0.0.1:8000`; only the dashboard server 
 - **Audit page**: live stage progress, funnel, spend by stage and engine, targets with each
   analyst's threat model, activity log, **Re-run on latest**, **Delete**. **Cancel** stops
   at once: it kills the audit's Claude/Codex processes and removes its sandbox containers.
-- **Settings**: **Engines** (sign the server's Claude Code in with a `claude setup-token` token or API key,
-  and Codex with a device code, no SSH needed), routing, limits and budgets, privilege gate, validation mode (auto / harness /
+- **Settings**: **Engines** (sign the server's Claude Code in with your Claude subscription, or a
+  `claude setup-token` token / API key, and Codex with a device code; no SSH needed), routing, limits and budgets, privilege gate, validation mode (auto / harness /
   KASAN VM), gVisor runtime, Codex cyber program and price table, **Notifications** (webhook
   for Slack/Discord, or Telegram: audit finished, vulnerability reproduced), **Storage** (disk
   usage, delete old clones and kernel caches), account password.

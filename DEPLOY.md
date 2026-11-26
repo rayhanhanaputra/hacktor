@@ -35,7 +35,7 @@ sudo -iu hacktor git clone git@github.com:rayhanhanaputra/hacktor.git /opt/hackt
 ## 3. Engines: log in as the `hacktor` user
 
 Easiest: skip the shell steps below and sign both engines in from the dashboard, under
-**Settings → Engines** (Claude: paste a `claude setup-token` token; Codex: device code). The
+**Settings → Engines** (Claude: subscription sign-in, or a pasted token; Codex: device code). The
 CLIs still have to be installed for the `hacktor` user.
 
 ```bash

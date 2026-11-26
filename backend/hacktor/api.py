@@ -220,31 +220,48 @@ def claude_test() -> dict:
     return {"ok": ok, "message": msg}
 
 
-@app.post("/api/engines/codex/login")
-def codex_login() -> dict:
+Engine = Literal["claude", "codex"]
+
+
+@app.post("/api/engines/{engine}/login")
+def engine_login(engine: Engine) -> dict:
     try:
-        return engine_auth.codex_login_start()
+        return engine_auth.FLOWS[engine].start()
     except RuntimeError as e:
         raise HTTPException(400, str(e))
 
 
-@app.get("/api/engines/codex/login")
-def codex_login_state() -> dict:
-    st = engine_auth.codex_login_state()
+class LoginCode(BaseModel):
+    code: str
+
+
+@app.post("/api/engines/{engine}/login/code")
+def engine_login_code(engine: Engine, body: LoginCode) -> dict:
+    try:
+        st = engine_auth.FLOWS[engine].submit(body.code)
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(400, str(e))
     if st["state"] == "done":
-        st["status"] = engine_auth.status(fresh=True)["codex"]
+        st["status"] = engine_auth.status(fresh=True)[engine]
     return st
 
 
-@app.delete("/api/engines/codex/login")
-def codex_login_cancel() -> dict:
-    engine_auth.codex_login_cancel()
-    return engine_auth.codex_login_state()
+@app.get("/api/engines/{engine}/login")
+def engine_login_state(engine: Engine) -> dict:
+    st = engine_auth.FLOWS[engine].state()
+    if st["state"] == "done":
+        st["status"] = engine_auth.status(fresh=True)[engine]
+    return st
 
 
-@app.post("/api/engines/codex/logout")
-def codex_logout() -> dict:
-    engine_auth.codex_logout()
+@app.delete("/api/engines/{engine}/login")
+def engine_login_cancel(engine: Engine) -> dict:
+    return engine_auth.FLOWS[engine].cancel()
+
+
+@app.post("/api/engines/{engine}/logout")
+def engine_logout(engine: Engine) -> dict:
+    engine_auth.logout(engine)
     return engine_auth.status(fresh=True)
 
 
