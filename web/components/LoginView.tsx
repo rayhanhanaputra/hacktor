@@ -73,7 +73,7 @@ export default function LoginView() {
               <div className="callout">
                 <div style={{ fontWeight: 600, marginBottom: 6 }}>No account yet</div>
                 <p className="sub" style={{ margin: 0 }}>Accounts are created on the server only. Run this in the project folder, then reload:</p>
-                <pre style={{ marginTop: 12 }}>./scripts/create-user.sh rayhan</pre>
+                <pre style={{ marginTop: 12 }}>./scripts/create-user.sh admin</pre>
               </div>
             ) : (
               <div className="stack" style={{ gap: 16 }}>

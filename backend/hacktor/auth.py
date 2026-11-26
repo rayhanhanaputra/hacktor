@@ -1,6 +1,6 @@
 """Authentication for a hosted hacktor instance.
 
-* Accounts are created from the server's shell only (`python -m hacktor.users add rayhan`);
+* Accounts are created from the server's shell only (`python -m hacktor.users add admin`);
   there is no public sign-up.
 * Passwords: scrypt (N=2^15, r=8, p=1) with a per-user random salt.
 * Sessions: random 256-bit token in an HttpOnly, SameSite=Lax cookie; only its

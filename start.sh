@@ -21,7 +21,7 @@ if [ "$HOST" != "127.0.0.1" ] && [ "$HOST" != "localhost" ]; then
 fi
 USERS=$(cd "$ROOT/backend" && .venv/bin/python -c "from hacktor import db, auth; db.init(); auth.init(); print(auth.user_count())")
 if [ "$USERS" = "0" ]; then
-  echo "! no login account yet. Create one first:  ./scripts/create-user.sh rayhan"
+  echo "! no login account yet. Create one first:  ./scripts/create-user.sh admin"
 fi
 
 (cd "$ROOT/web" && npm run build >/dev/null)

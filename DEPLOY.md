@@ -28,9 +28,9 @@ sudo useradd -m -s /bin/bash hacktor
 sudo usermod -aG docker hacktor
 [ -e /dev/kvm ] && sudo usermod -aG kvm hacktor          # kernel PoCs use KVM when available
 sudo mkdir -p /opt/hacktor && sudo chown hacktor:hacktor /opt/hacktor
-sudo -iu hacktor git clone git@github.com:rayhanhanaputra/hacktor.git /opt/hacktor
+sudo -iu hacktor git clone https://github.com/rayhanhanaputra/hacktor.git /opt/hacktor
 ```
-(Use a deploy key or `gh auth login` for the private repo.)
+(For a private fork, use a deploy key or `gh auth login`.)
 
 ## 3. Engines: log in as the `hacktor` user
 
@@ -54,7 +54,7 @@ sudo cp /opt/hacktor/deploy/hacktor.env.example /etc/hacktor.env
 sudo nano /etc/hacktor.env                      # set HACKTOR_PUBLIC_URL=https://your-domain
 sudo chmod 600 /etc/hacktor.env
 
-sudo -iu hacktor /opt/hacktor/scripts/create-user.sh rayhan   # prompts for the password
+sudo -iu hacktor /opt/hacktor/scripts/create-user.sh admin   # prompts for the password
 
 sudo cp /opt/hacktor/deploy/hacktor.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now hacktor

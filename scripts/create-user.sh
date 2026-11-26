@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Create a hacktor login (prompts for the password; it is never echoed or logged).
-#   ./scripts/create-user.sh rayhan
-#   ./scripts/create-user.sh rayhan --passwd     # change an existing password
+#   ./scripts/create-user.sh admin
+#   ./scripts/create-user.sh admin --passwd     # change an existing password
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 USER_NAME="${1:?usage: create-user.sh <username> [--passwd]}"

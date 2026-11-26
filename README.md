@@ -1,217 +1,210 @@
-# hacktor
+<div align="center">
 
-LLM vulnerability research for open-source repositories. Paste a GitHub URL; get
-sandbox-validated vulnerabilities with exploitability assessments, verified candidate
-patches, and disclosure-ready reports, all reviewed by a human before anything goes upstream.
+<img src="docs/banner.svg" alt="hacktor: hack the open source" width="100%">
 
-The pipeline follows OpenAI's Linux-kernel research
-([“A thousand fewer paths to root”](https://openai.com/index/a-thousand-fewer-paths-to-root/)),
-with the analyst methodology of the open-source
-[Codex Security plugin](https://github.com/openai/plugins/tree/main/plugins/codex-security).
-It is generalised to projects in any mainstream language (C/C++, Rust, Go, Java/Kotlin, Python,
-JavaScript/TypeScript, PHP, Ruby, C#, ...) and runs on two engines: **Claude Code**
-(`claude -p`) and **Codex** (`codex exec`), plus an optional OpenAI-compatible gateway.
+### Point it at a GitHub repo. Get proven vulnerabilities, not a wall of warnings.
 
-```
-GitHub URL
- └ clone (shallow; sparse to your scope) + profile
-   └ Scout     rank files by low-privilege reachability             cheap model
-     └ Analyst  threat model + source→control→sink candidates        BOTH engines
-       └ Dedup   merge the same bug across engines and target files
-         └ Screen  kill false positives; severity rubric; human FP feedback   the OTHER engine
-           └ Privilege gate  only low-privilege-reachable bugs go to the sandbox
-             └ Validate  PoC → sandbox → feedback loop (time-boxed, give-up conditions)
-               │   userspace: ASan/UBSan harness in Docker
-               │   Linux kernel: KASAN kernel in QEMU, PoC runs as uid 1000
-               │   verdict: report must fire IN the reported function (independent path check)
-               └ Dedup   by crash signature
-                 └ Triage  exploitability: primitive, impact class, mitigations   the OTHER engine
-                   └ Patch  → re-run PoC on patched code → adversarial review (the OTHER engine)
-                     └ Variant merge  findings fixed by the same patch = one vulnerability
-                       └ Human review · revalidate on latest HEAD · export report
-```
+**hacktor** is a self-hosted AI vulnerability researcher for open-source maintainers.
+It reads your code like a security engineer, **proves** each bug in a sandbox,
+writes the patch, and hands you a disclosure-ready report. From a web app's SQL injection
+to a Linux kernel bug that could lead to local privilege escalation.
 
-## How this maps to the OpenAI research
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-a3e635?style=flat-square)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.12%2B-3776ab?style=flat-square&logo=python&logoColor=white)](backend/requirements.txt)
+[![Next.js](https://img.shields.io/badge/dashboard-Next.js-000?style=flat-square&logo=nextdotjs)](web/package.json)
+[![Engines](https://img.shields.io/badge/engines-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20any%20OpenAI--compatible-5ea8ff?style=flat-square)](#-engines)
+[![Languages](https://img.shields.io/badge/languages-any-e76624?style=flat-square)](#-every-language-down-to-the-kernel)
 
-| OpenAI pipeline | hacktor |
-|---|---|
-| Scout agents pick targets by low-privilege reachability and security relevance | `scout` stage: heuristic pre-rank, then an LLM picks targets with a stated attack surface |
-| Analyst agents: threat model, then hunt (workflow “similar to the Codex Security plugin”) | `analyst` prompt follows the plugin's method: threat model, forward/backward tracing, sibling checks, source→control→sink, counterevidence, proof gaps |
-| 2,308 candidates **after dedup** | Run-wide dedup across both engines and all target files before screening |
-| Validate only low-privilege-reachable, no-capability bugs that show memory corruption | Privilege gate (configurable) + `sanitizer_detectable` screen; others go to manual review |
-| Triage agent writes a PoC, runs it in an isolated VM with **KASAN**, reads program output and console, iterates | `validate` stage: PoC → sandbox → feedback loop. Kernel trees: x86_64 defconfig + KASAN kernel built from the audited commit, PoC booted in QEMU as uid 1000, serial console parsed |
-| “Validate the path, not just the result”; independent check that the exploit used its assigned bug | A run counts only if the crash report (sanitizer/KASAN; for other languages a runtime panic or uncaught exception) names the **analyst's** function in its top frames; a crash elsewhere is rejected |
-| Give-up conditions | Attempts and wall-clock limit per finding, per-call budget, run budget |
-| Screening agent after reproduction: leaks vs. memory corruption, drop no-exploitation-path | `triage` stage: impact class, exploitability, primitive, mitigations, final CVSS. **No weaponised exploits** (see below) |
-| Variant analysis → 948 **distinct patches** | Dedup by crash signature, then merge findings fixed by the same patch |
-| Patches: minimal, project style, variants, static checks | `patch` stage, then **re-run the PoC against the patched code** (the patched kernel is rebuilt), then adversarial review by the other engine |
-| Human review before reporting; critical first | Review workflow in the dashboard; findings ordered by exploitability and severity; Markdown report export |
-| Revalidate against current code before reporting | “Revalidate on latest”: fresh clone of HEAD, replay the stored PoC |
-| Rescan as models improve | “Re-run on latest” per audit; human false-positive verdicts carry over to later scans of the same repo |
-| Re-evaluate scaffolding per model generation | Thin harness: one prompt per stage, structured output, no technique library |
-| Isolation, defense in depth (gVisor, Firecracker) | Docker with no network, read-only source, no capabilities, non-root, resource limits; optional gVisor (`runsc`) runtime |
+[Quickstart](#-quickstart) · [How it works](#-how-it-works) · [Languages](#-every-language-down-to-the-kernel) · [Proof, not guesses](#-proof-not-guesses) · [Self-hosting](DEPLOY.md) · [Safety](#-safety-model)
 
-**Deliberately not implemented: ExploitDev.** OpenAI also built full privilege-escalation
-exploits against hardened kernels to measure impact. hacktor assesses exploitability instead
-(triage stage). Weaponised exploits are not needed to fix or disclose a bug, and producing them
-from a hosted service is a liability.
+</div>
 
-## Engine scheme (preset `cross`, recommended)
+---
 
-| Stage | Engine | Why |
-|---|---|---|
-| scout | claude `haiku` | High volume, shallow judgement |
-| analyst | **claude `opus` + codex**, in parallel | Different models miss different bugs; union = recall |
-| screen | **cross** | The engine that did *not* find the bug judges it |
-| validate | codex | PoC writing; the verdict is deterministic, so engine bias doesn't matter |
-| triage | **cross** (claude) | Independent of the PoC author |
-| patch | claude `sonnet` | Small, style-matching diffs |
-| patch review | **cross** (codex) | Hunts bypasses and missed variants |
+## Why hacktor
 
-Other presets: `claude-only`, `codex-only`, `cheap`. If an engine is blocked for account
-reasons (e.g. Codex Daybreak without hardware-key auth), its stages fall back to the other
-engine for that audit, with a warning.
+Static analyzers drown maintainers in false positives. Asking one chatbot "is my code secure?"
+gives you confident guesses. hacktor works more like a small security team:
 
-## Setup
+- 🔎 **Hunts like a researcher.** It builds a threat model, then traces attacker input from source
+  to sink across files. Bug classes: memory corruption, injection, deserialisation, path traversal,
+  SSRF, XXE, auth bypass, ReDoS, prototype pollution, and more.
+- 🧪 **Proves what it reports.** Every finding gets a proof of concept that runs **your real code**
+  in an isolated sandbox. A crash only counts if it fires *inside the reported function*.
+- 🤝 **Two models check each other.** Claude Code and Codex audit in parallel. The engine that
+  did *not* find a bug is the one that judges it.
+- 🩹 **Ships the fix.** It writes a minimal patch, re-runs the PoC against the patched code, and
+  has the other model review the patch for bypasses.
+- 🧑‍⚖️ **You stay in charge.** Nothing is reported automatically. You review every finding, then
+  export Markdown, CSV, JSON or **SARIF** (GitHub code scanning).
+- 🏠 **Runs on your machine.** Self-hosted, using your own Claude / Codex subscription or any
+  OpenAI-compatible gateway. Your code never goes anywhere you didn't choose.
+
+## 🚀 Quickstart
+
+**You need:** `git`, Python 3.12+, Node.js 20+, Docker (for sandbox validation), and at
+least one engine: [Claude Code](https://docs.anthropic.com/en/docs/claude-code),
+[Codex CLI](https://github.com/openai/codex), or an OpenAI-compatible API.
 
 ```bash
-# 1. engines (log in once)
-claude --version && codex --version
+git clone https://github.com/rayhanhanaputra/hacktor.git && cd hacktor
 
-# 2. Docker runtime for PoC validation
-brew install --cask orbstack            # or Colima / Docker Desktop
-
-# 3. create your login (password is prompted, never echoed)
-./scripts/create-user.sh rayhan
-
-# 4. run
-./start.sh                              # production build -> http://127.0.0.1:3000
-./dev.sh                                # development (hot reload)
+./scripts/create-user.sh admin     # your login (password is prompted, never echoed)
+./start.sh                         # installs deps, builds, serves http://127.0.0.1:3000
 ```
 
-On first login the Dashboard shows a setup checklist with **Build sandbox image** and
-(for kernel audits) **Build kernel image** buttons. All data lives in `backend/data/`.
+Then open the dashboard and follow the setup checklist:
 
-Manage accounts: `./scripts/create-user.sh <name>` · `./scripts/create-user.sh <name> --passwd` ·
-`cd backend && .venv/bin/python -m hacktor.users list|remove <name>`.
+1. **Sign in an engine**: *Settings → Engines*. Use a Claude subscription, an API key, a Codex
+   device code, or a custom gateway URL and key.
+2. **Build the sandbox image**: one click on the Dashboard. Do the same for the kernel image if
+   you audit Linux.
+3. **New audit**: paste `https://github.com/<you>/<repo>` and press *Start*.
 
-## Hosting online
+> [!TIP]
+> Big codebase? Give the audit an **include path** (`net/ipv4`, `src/parser`, …). The clone
+> becomes sparse, and the scan stays fast and cheap.
 
-**Step-by-step VPS guide (systemd, Caddy, backups): [DEPLOY.md](DEPLOY.md).**
+## 🧠 How it works
 
-hacktor runs Claude, Codex and Docker on the host, so treat it as an admin tool.
+```mermaid
+flowchart LR
+    A["GitHub URL"] --> B["Clone + profile"]
+    B --> C["Scout<br/><sub>rank files by attacker reachability</sub>"]
+    C --> D["Analyst ×2<br/><sub>Claude + Codex in parallel</sub>"]
+    D --> E["Dedup + Screen<br/><sub>the other model kills false positives</sub>"]
+    E --> F{"Crash-provable?"}
+    F -- yes --> G["Sandbox PoC<br/><sub>sanitizer · panic · exception · KASAN</sub>"]
+    F -- no --> H["AI validator<br/><sub>evidence + optional sandbox PoC</sub>"]
+    G --> I["Exploitability triage"]
+    I --> J["Patch → re-run PoC → adversarial review"]
+    H --> K["Human review"]
+    J --> K
+    K --> L["Report · SARIF · disclosure"]
+```
 
-1. Put it behind HTTPS. Example Caddyfile:
-   ```
-   hacktor.example.com {
-       reverse_proxy 127.0.0.1:3000
-   }
-   ```
-2. Start it with the public URL (enables `Secure` cookies; `start.sh` refuses to listen on a
-   non-local address without an `https://` URL):
-   ```bash
-   HACKTOR_PUBLIC_URL=https://hacktor.example.com ./start.sh          # Caddy on the same host
-   HOST=0.0.0.0 HACKTOR_PUBLIC_URL=https://hacktor.example.com ./start.sh   # proxy elsewhere
-   ```
-3. Create the account on the server: `./scripts/create-user.sh rayhan`. For containers/PaaS
-   you can bootstrap once with `HACKTOR_ADMIN_USER` / `HACKTOR_ADMIN_PASSWORD`.
+| Stage | What happens | Default engine |
+|---|---|---|
+| **Scout** | Heuristic pre-rank, then an LLM picks files where a real attacker's input lands | Claude Haiku |
+| **Analyst** | Threat model → forward/backward tracing → source → control → sink candidates, with counterevidence and proof gaps | Claude Opus **+** Codex |
+| **Screen** | Skeptical second opinion, severity and CVSS rubric, learns from your past false-positive verdicts | the *other* engine |
+| **Sandbox PoC** | Writes a harness around the real code, runs it, reads the output, iterates (time-boxed) | Codex |
+| **AI validation** | For bugs that don't crash (injection, auth, logic): traces the full path and can run a sandbox PoC that shows the effect. Verdict: confirmed, refuted or inconclusive | the *other* engine |
+| **Triage** | Impact class, primitive, mitigations, exploitability, final CVSS | the *other* engine |
+| **Patch** | Minimal diff → PoC re-run on the patched code → review for bypasses and missed variants | Claude Sonnet → *other* |
+| **Human review** | Confirm, mark false positive, or mark reported. Revalidate on the latest commit before you disclose | **you** |
 
-The FastAPI backend always binds to `127.0.0.1:8000`; only the dashboard server reaches it.
+Every stage is configurable: pick Claude, Codex or a custom gateway **per stage**, with its own model
+and effort (*Settings → General*).
 
-### Login security
-- No public sign-up; accounts are created from the server shell.
-- Passwords: scrypt with per-user salt, minimum 12 characters.
-- Sessions: random 256-bit token in an `HttpOnly`, `SameSite=Lax` (and `Secure` on HTTPS)
-  cookie; only its SHA-256 is stored. 7-day lifetime (`HACKTOR_SESSION_DAYS`). Changing the
-  password logs out every other session.
-- Every `/api` route requires a session (enforced in the backend, not just the UI).
-  State-changing requests also need the `X-Requested-With: hacktor` header (CSRF), and there
-  is no CORS.
-- Failed logins are throttled per client address (8 per 15 min). The per-username limit is
-  much higher (60 per 15 min) so a stranger can't lock the owner out with wrong passwords.
+## 🌍 Every language, down to the kernel
 
-## Using it
-
-- **New audit**: GitHub URL, optional sub-path scope and branch, engine routing, limits.
-  Audits queue; **Settings → General → Audits at the same time** controls concurrency.
-- **Vulnerabilities**: every screened-in finding across audits, with filters (status,
-  minimum CVSS, patch available, found by both engines), and **export** as CSV, JSON or
-  SARIF 2.1.0 (GitHub code scanning, DefectDojo, IDEs). Each audit page exports its own findings.
-- **Vulnerability page**:
-  - **Risks**: root cause (source → control → sink), exploitability assessment, counterevidence.
-  - **Solution**: verified patch and its adversarial review.
-  - **Proof of concept**: every attempt with its output.
-  - Sidebar: Details, Timeline, **Revalidate on latest**, human review, and **Export report**.
-- **Audit page**: live stage progress, funnel, spend by stage and engine, targets with each
-  analyst's threat model, activity log, **Re-run on latest**, **Delete**. **Cancel** stops
-  at once: it kills the audit's Claude/Codex processes and removes its sandbox containers.
-- **Settings**: **Engines** (sign the server's Claude Code in with your Claude subscription, or a
-  `claude setup-token` token / API key, and Codex with a device code; no SSH needed), routing, limits and budgets, privilege gate, validation mode (auto / harness /
-  KASAN VM), gVisor runtime, Codex cyber program and price table, **Notifications** (webhook
-  for Slack/Discord, or Telegram: audit finished, vulnerability reproduced), **Storage** (disk
-  usage, delete old clones and kernel caches), account password.
-
-For 9Router or another OpenAI-compatible gateway, open **Settings → Engines**, save the
-base URL (for example `https://9router.com/v1`), save its API key, load/select a model,
-then pick **gateway (custom)** as the engine for any stage under **Settings → General →
-Choose the engine for each stage** (a stage can name its own gateway model; empty = the default
-model). The key is stored separately from run configurations and is never returned by the
-settings API. The gateway has no tools, so each call gets the relevant source inlined (the
-target file for Analyst, the code around the finding for later stages) and is sent to
-`/chat/completions`; the sandbox still builds and runs any PoC it returns. Gateway token usage
-is recorded; gateway spend counts as $0 toward the audit budget.
-
-## Scoping huge projects
-
-Always set sub-paths for kernels and browsers; the clone becomes sparse.
-
-| Project | Good first scopes |
+| Language | How a bug is proven in the sandbox |
 |---|---|
-| torvalds/linux | `net/netfilter`, `net/ipv4`, `fs/ext4`, `io_uring`, `drivers/usb/core` |
-| chromium/chromium | `third_party/blink/renderer/core/html/parser`, `net/http`, `media/formats` |
-| mozilla/gecko-dev | `image/decoders`, `netwerk/protocol/http`, `dom/media` |
-| FFmpeg, libarchive, curl, ImageMagick | `libavformat`, `libarchive`, `lib`, `coders` |
+| C, C++, Objective-C | ASan / UBSan / MSan report in a harness built from the real source |
+| Rust, Go | Runtime panic (index, nil, overflow, data race); ASan for `unsafe` / cgo |
+| Java, Kotlin, Scala | Uncaught exception whose stack passes through the vulnerable method |
+| Python, JavaScript / TypeScript, PHP, Ruby, C# / .NET | Uncaught exception / fatal error through the vulnerable function |
+| **Linux kernel** | **KASAN** kernel built from the audited commit, booted in QEMU, PoC runs as an **unprivileged user (uid 1000)** |
+| Any language, non-crash bugs | **AI validator**: injection, deserialisation, traversal, SSRF, authz. Evidence plus a sandbox PoC that prints the effect |
 
-Kernel validation fetches the full commit into a Docker volume (the analysis clone stays
-sparse). The first KASAN build per commit takes 20–60 min and is cached. A PoC that needs extra
-`CONFIG_*` options gets its own cached build. On Apple Silicon the x86_64 kernel runs under
-QEMU TCG (slower). On x86_64 Linux hosts with `/dev/kvm` it uses KVM.
+The sandbox ships clang, gcc, Rust, Go, OpenJDK 21, Node.js + TypeScript, Python, PHP, Ruby
+and .NET 8. Scope covers about 40 file types by default. Edit them in *Settings → General*.
 
-## Cost controls
+**Kernel LPE.** For kernel trees, hacktor goes after the bugs that turn into local privilege
+escalation: memory corruption reachable from an unprivileged user through syscalls, ioctls,
+netlink, io_uring or filesystems. It reproduces them under KASAN as a normal user, and the triage
+stage assesses whether the primitive is exploitable. It stops at proof: it does **not** build
+weaponised root exploits (see [Responsible use](#-responsible-use)).
 
-`max_targets`, `max_validate` and `max_patch` cap the funnel. `validate_attempts` and
-`validate_timeout_s` are the give-up conditions. `per_call_budget_usd` is passed to
-`claude --max-budget-usd`, and `run_budget_usd` stops scheduling new work. Codex reports
-tokens only, so set its price table in Settings to count it toward the budget (until then
-each audit logs a warning that only Claude spend is counted).
+## ✅ Proof, not guesses
 
-Transient engine errors (network, 5xx, overloaded, rate limits) are retried with backoff
-(`agent_retries`, default 2: after 30 s and 90 s, doubled for rate limits). Timeouts and
-account blocks are not retried; a blocked engine's stages move to the other engine.
+LLM bug hunters hallucinate. hacktor is built to reject its own mistakes:
 
-## Disk
+- **The verdict is decided by code, not by the model.** A PoC "reproduces" only when the
+  orchestrator sees a real crash report, *and* the analyst's reported function is in its top
+  stack frames. A crash somewhere else doesn't count. An exception the harness throws itself
+  doesn't count either.
+- **Cross-model judging.** The model that found a bug never screens it, validates it with AI,
+  triages it or reviews its patch.
+- **Dedup by crash signature and by fix.** Bugs fixed by the same patch merge into one vulnerability.
+- **Revalidate before disclosure.** A fresh clone of the latest commit replays the stored PoC.
+- **Your verdicts carry over.** Findings you mark as false positives are fed back to the
+  screener on later scans of the same repo.
 
-After an audit, its clone and agent workspaces are deleted (set **Keep the cloned repository**
-in Settings → Storage to keep them). PoCs, logs and findings stay. Kernel source/KASAN build
-volumes are kept as a cache; delete them from Settings → Storage when disk runs low.
+## 🔌 Engines
 
-## Safety model (the repository under audit is untrusted)
+| Engine | How it connects | Good at |
+|---|---|---|
+| **Claude Code** (`claude -p`) | Sign in from the dashboard with your Claude subscription, a `setup-token`, or an API key | Deep analysis, patches |
+| **Codex** (`codex exec`) | Device-code sign-in from the dashboard | Analysis, PoC writing |
+| **Custom gateway** | Any OpenAI-compatible `/v1/chat/completions` (e.g. 9Router, LiteLLM, OpenRouter) | Any model you like, per stage |
 
-- Agents get **read-only** access (Claude: `Read/Grep/Glob` only; Codex: `-s read-only`). They
-  run from a neutral workspace, so a planted `CLAUDE.md`/`AGENTS.md` isn't loaded, along with
-  `--setting-sources user` (no repo hooks), `--strict-mcp-config`, and git hooks disabled.
-- **Only the orchestrator executes code**, and only in containers: no network, read-only
-  source, all capabilities dropped, non-root (the service user's uid, so the PoC can write to
-  its bind-mounted work dir on Linux), memory/CPU/pid limits, optional gVisor. Kernel
-  PoCs additionally run inside a QEMU VM as an unprivileged user.
-- Nothing is reported automatically.
+Presets: `cross` (recommended), `claude-only`, `codex-only`, `cheap`. An engine blocked
+mid-audit (account or policy block) hands its stages to another engine automatically.
+Rate limits and network errors are retried with backoff.
 
-## Limits
+## 🖥️ The dashboard
 
-- Userspace PoCs are harnesses around the real source. For full-engine browser bugs, the
-  project's own ASan build is a better target (not automated yet).
-- Bugs whose harm is not a crash (injection, deserialisation, path traversal, SSRF, logic and
-  permission bugs; `kept_static`) are not validated in the sandbox and go to human review.
-- Managed-language PoCs run without network, so third-party dependencies (Maven, pip, npm,
-  NuGet) are unavailable; harnesses compile the real files and stub what is missing.
+- **Audits**: queue, live stage progress, funnel, spend by stage and engine, search, bulk delete.
+- **Vulnerabilities**: every finding across all repos, with server-side search, filters and pagination.
+- **Finding page**: root cause, PoC attempts with output, AI-validation evidence, verified patch,
+  timeline, one-click **Revalidate on latest** and **Export report**.
+- **Notifications**: Slack, Discord or Telegram when an audit finishes or a bug is proven.
+- **Exports**: CSV, JSON, **SARIF 2.1.0** (GitHub code scanning, DefectDojo, IDEs), Markdown reports.
+
+## 🛡️ Safety model
+
+The repository under audit is **untrusted input**:
+
+- Agents are **read-only** (Claude: `Read/Grep/Glob`; Codex: `-s read-only`). They run from a
+  neutral workspace, so a planted `CLAUDE.md` / `AGENTS.md`, repo hooks or MCP config never load.
+- **Only the orchestrator executes code, and only in a container**: no network, read-only source,
+  all capabilities dropped, non-root, memory/CPU/pid limits, optional **gVisor** (`runsc`).
+  Kernel PoCs additionally run inside a QEMU VM as an unprivileged user.
+- Logins: no public sign-up, scrypt passwords, `HttpOnly` session cookies, CSRF header, rate-limited
+  login. Every `/api` route requires a session.
+
+## 💸 Cost controls
+
+Hard caps on every funnel stage (`max_targets`, `max_validate`, `max_ai_validate`, `max_patch`).
+Each PoC has an attempt and time limit, every Claude call has a USD cap, and each audit has a run
+budget that stops new work. Transient errors are retried with backoff. Spend is shown per stage
+and per engine.
+
+## ☁️ Self-hosting
+
+hacktor runs well on a 4 vCPU / 8 GB VPS (16 GB and KVM for kernel work). The
+**[DEPLOY.md](DEPLOY.md)** guide covers systemd, Caddy (HTTPS), backups and updates.
+
+## 🤝 Responsible use
+
+hacktor is for **defenders**: maintainers auditing their own projects, and researchers doing
+coordinated disclosure.
+
+- Scan code you own or are allowed to test, and report findings privately to the maintainers first.
+- hacktor **proves** vulnerabilities and assesses exploitability. It deliberately does **not**
+  generate weaponised exploits (shells, persistence, full LPE chains). A fix or a disclosure doesn't
+  need one, and building one is a liability.
+- Every finding passes **human review**. Nothing is filed or published automatically.
+
+## 🗺️ Limitations and roadmap
+
+- PoCs are harnesses around the real source, not full builds. For whole-browser bugs, the
+  project's own ASan build would be a better target (not automated yet).
+- The sandbox has no network, so third-party packages (Maven, pip, npm, NuGet) are stubbed, not installed.
 - The kernel validator targets x86_64.
+- AI-validated findings are verdicts with evidence, not crashes. Treat them as strong leads for review.
+
+## 🙏 Acknowledgements
+
+The pipeline follows OpenAI's Linux kernel research,
+[*A thousand fewer paths to root*](https://openai.com/index/a-thousand-fewer-paths-to-root/), and
+the analyst method of the open-source
+[Codex Security plugin](https://github.com/openai/plugins/tree/main/plugins/codex-security).
+hacktor generalises that design to every language, runs two engines that check each other, and
+adds AI validation for bugs that don't crash.
+
+## 📄 License
+
+[Apache-2.0](LICENSE). Use it, fork it, ship it. Please hack responsibly.

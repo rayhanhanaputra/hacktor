@@ -1,9 +1,9 @@
 """Manage hacktor accounts from the server shell (there is no web sign-up).
 
-    python -m hacktor.users add rayhan        # prompts for a password
-    python -m hacktor.users passwd rayhan     # change password, logs out all sessions
+    python -m hacktor.users add admin        # prompts for a password
+    python -m hacktor.users passwd admin     # change password, logs out all sessions
     python -m hacktor.users list
-    python -m hacktor.users remove rayhan
+    python -m hacktor.users remove admin
 """
 from __future__ import annotations
 
