@@ -6,16 +6,16 @@
 
 **hacktor** is a self-hosted AI vulnerability researcher for open-source maintainers.
 It reads your code like a security engineer, **proves** each bug in a sandbox,
-writes the patch, and hands you a disclosure-ready report. From a web app's SQL injection
-to a Linux kernel bug that could lead to local privilege escalation.
+writes the patch, and hands you a disclosure-ready report. Web apps, libraries, parsers, CLIs,
+daemons, kernels: if it has source code, hacktor can audit it.
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-a3e635?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12%2B-3776ab?style=flat-square&logo=python&logoColor=white)](backend/requirements.txt)
 [![Next.js](https://img.shields.io/badge/dashboard-Next.js-000?style=flat-square&logo=nextdotjs)](web/package.json)
 [![Engines](https://img.shields.io/badge/engines-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20any%20OpenAI--compatible-5ea8ff?style=flat-square)](#-engines)
-[![Languages](https://img.shields.io/badge/languages-any-e76624?style=flat-square)](#-every-language-down-to-the-kernel)
+[![Languages](https://img.shields.io/badge/languages-any-e76624?style=flat-square)](#-any-language-any-codebase)
 
-[Quickstart](#-quickstart) · [How it works](#-how-it-works) · [Languages](#-every-language-down-to-the-kernel) · [Proof, not guesses](#-proof-not-guesses) · [Self-hosting](DEPLOY.md) · [Safety](#-safety-model)
+[Quickstart](#-quickstart) · [How it works](#-how-it-works) · [Languages](#-any-language-any-codebase) · [Proof, not guesses](#-proof-not-guesses) · [Self-hosting](DEPLOY.md) · [Safety](#-safety-model)
 
 </div>
 
@@ -97,7 +97,7 @@ flowchart LR
 Every stage is configurable: pick Claude, Codex or a custom gateway **per stage**, with its own model
 and effort (*Settings → General*).
 
-## 🌍 Every language, down to the kernel
+## 🌍 Any language, any codebase
 
 | Language | How a bug is proven in the sandbox |
 |---|---|
@@ -105,17 +105,17 @@ and effort (*Settings → General*).
 | Rust, Go | Runtime panic (index, nil, overflow, data race); ASan for `unsafe` / cgo |
 | Java, Kotlin, Scala | Uncaught exception whose stack passes through the vulnerable method |
 | Python, JavaScript / TypeScript, PHP, Ruby, C# / .NET | Uncaught exception / fatal error through the vulnerable function |
-| **Linux kernel** | **KASAN** kernel built from the audited commit, booted in QEMU, PoC runs as an **unprivileged user (uid 1000)** |
+| Linux kernel | KASAN kernel built from the audited commit, booted in QEMU, PoC runs as an unprivileged user |
 | Any language, non-crash bugs | **AI validator**: injection, deserialisation, traversal, SSRF, authz. Evidence plus a sandbox PoC that prints the effect |
 
 The sandbox ships clang, gcc, Rust, Go, OpenJDK 21, Node.js + TypeScript, Python, PHP, Ruby
 and .NET 8. Scope covers about 40 file types by default. Edit them in *Settings → General*.
 
-**Kernel LPE.** For kernel trees, hacktor goes after the bugs that turn into local privilege
-escalation: memory corruption reachable from an unprivileged user through syscalls, ioctls,
-netlink, io_uring or filesystems. It reproduces them under KASAN as a normal user, and the triage
-stage assesses whether the primitive is exploitable. It stops at proof: it does **not** build
-weaponised root exploits (see [Responsible use](#-responsible-use)).
+**What it looks for** depends on your code: memory corruption in C/C++, injection and auth
+bypass in web backends, unsafe deserialisation in Java/.NET/Python, path traversal and
+zip-slip in file handling, SSRF and XXE in network code, ReDoS and crash-on-input DoS
+anywhere. Each finding is ranked by **who can reach it**: an unauthenticated remote attacker
+ranks above a logged-in user, a logged-in user above a local user, and a local user above an admin.
 
 ## ✅ Proof, not guesses
 
@@ -184,7 +184,7 @@ coordinated disclosure.
 
 - Scan code you own or are allowed to test, and report findings privately to the maintainers first.
 - hacktor **proves** vulnerabilities and assesses exploitability. It deliberately does **not**
-  generate weaponised exploits (shells, persistence, full LPE chains). A fix or a disclosure doesn't
+  generate weaponised exploits (shells, persistence, exploit chains). A fix or a disclosure doesn't
   need one, and building one is a liability.
 - Every finding passes **human review**. Nothing is filed or published automatically.
 
