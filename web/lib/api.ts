@@ -100,6 +100,7 @@ export type Routing = {
 };
 export type Health = {
   engines: Record<string, boolean>;
+  engine_login?: Record<string, boolean>;
   docker: {
     ok: boolean; info: string; image: string; image_built: boolean; kernel_image: string; kernel_image_built: boolean;
     runtime: string; runtime_ok: boolean;

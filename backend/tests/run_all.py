@@ -14,7 +14,7 @@ CASES = [
     ("pipeline: userspace harness", ["pipeline_mock.py", "{repo}", "harness"]),
     ("pipeline: kernel KASAN VM", ["pipeline_mock.py", "{repo}", "kernel-vm"]),
     ("retry / cancel / export / storage / notify", ["features.py"]),
-    ("docker sandbox (skipped without Docker)", ["sandbox_docker.py"]),
+    ("docker sandbox (real Docker; skips without it)", ["sandbox_docker.py"]),
 ]
 
 failed = 0

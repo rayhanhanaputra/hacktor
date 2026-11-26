@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import db, procs
+from . import db, engine_auth, procs
 from .config import PROMPTS_DIR, CodexSettings, EngineSpec
 
 GUARD = (
@@ -150,7 +150,7 @@ def _claude(spec, run_id, stage, text, schema, repo_dir, workspace, budget_usd, 
         cmd += ["--model", spec.model]
     if spec.effort:
         cmd += ["--effort", spec.effort]
-    env = {**os.environ, "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "0"}
+    env = {**os.environ, **engine_auth.claude_env(), "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "0"}
     proc, secs = _run(cmd, text, workspace, env, timeout_s, run_id, stage, "claude")
 
     try:

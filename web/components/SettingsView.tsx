@@ -2,11 +2,12 @@
 
 import { useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
+import EnginesTab from "@/components/EnginesTab";
 import { RoutingPicker } from "@/components/NewRun";
 import Setup from "@/components/Setup";
 import { api, type AppSettings, bytes, type Health, type Storage } from "@/lib/api";
 
-const TABS = ["General", "Limits", "Codex", "Sandbox", "Notifications", "Storage", "Account"] as const;
+const TABS = ["General", "Engines", "Limits", "Codex", "Sandbox", "Notifications", "Storage", "Account"] as const;
 const PRIVS: [string, string][] = [
   ["remote-unauthenticated", "Unauthenticated remote attacker"],
   ["remote-authenticated", "Authenticated remote attacker"],
@@ -233,9 +234,11 @@ export default function SettingsView() {
             </>
           )}
 
+          {tab === "Engines" && <EnginesTab />}
+
           {tab === "Account" && <AccountTab />}
 
-          {tab !== "Account" && <div className="savebar">
+          {tab !== "Account" && tab !== "Engines" && <div className="savebar">
             <button className="btn primary" disabled={!dirty || saving} onClick={save} style={{ padding: "11px 22px" }}>
               {saving ? "Saving…" : "Save settings"}
             </button>

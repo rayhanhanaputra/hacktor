@@ -234,4 +234,26 @@ for _ in range(50):
 ok(got and got[0]["event"] == "reproduced" and "HYPERLINK" in got[0]["text"], "reproduced-finding notification")
 srv.shutdown()
 
+# ---------------------------------------------------------------- engine sign-in (Claude token storage)
+import os, stat  # noqa: E401,E402
+from hacktor import engine_auth  # noqa: E402
+try:
+    engine_auth.set_claude_token("not-a-token")
+    ok(False, "malformed Claude token rejected")
+except ValueError:
+    ok(True, "malformed Claude token rejected")
+engine_auth.set_claude_token("sk-ant-oat01-" + "A" * 40)
+mode = stat.S_IMODE(os.stat(engine_auth.CLAUDE_FILE).st_mode)
+ok(mode == 0o600 and engine_auth.claude_env() == {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-" + "A" * 40},
+   f"OAuth token stored 0600 and passed as CLAUDE_CODE_OAUTH_TOKEN ({oct(mode)})")
+engine_auth.set_claude_token("sk-ant-api03-" + "B" * 40)
+ok(list(engine_auth.claude_env()) == ["ANTHROPIC_API_KEY"], "API key passed as ANTHROPIC_API_KEY")
+with TestClient(api.app) as c:
+    c.post("/api/auth/login", json={"username": "rayhan", "password": "test-only-Passw0rd-1"}, headers=H_)
+    body = c.get("/api/engines").text
+    ok("B" * 40 not in body and "BBBB" in body, "engine status shows only the token's last 4 characters")
+    ok(c.put("/api/engines/claude/token", json={"token": "nope"}, headers=H_).status_code == 400, "bad token → 400")
+    c.delete("/api/engines/claude/token", headers=H_)
+    ok(engine_auth.claude_env() == {}, "token removed")
+
 sys.exit(1 if FAILED else 0)

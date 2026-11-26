@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
-from . import auth, db, engines, kernel, notify, pipeline, report, sandbox, scheduler, settings
+from . import auth, db, engine_auth, engines, kernel, notify, pipeline, report, sandbox, scheduler, settings
 from .config import BACKEND_DIR, DB_PATH, PRESETS, REPOS_DIR, WORK_DIR
 from .repo import parse_github_url
 
@@ -153,6 +153,7 @@ def health() -> dict:
     if ok:
         runtimes = subprocess.run(["docker", "info", "--format", "{{json .Runtimes}}"], capture_output=True, text=True).stdout
     return {"engines": engines.available(),
+            "engine_login": {k: v.get("logged_in", False) for k, v in engine_auth.status().items() if k in ("claude", "codex")},
             "docker": {"ok": ok, "info": info, "image": d.sandbox_image, "image_built": ok and sandbox.image_ok(d.sandbox_image),
                        "kernel_image": d.kernel_image, "kernel_image_built": ok and kernel.image_ok(d),
                        "runtime": d.sandbox_runtime or "runc",
@@ -186,6 +187,65 @@ def build_sandbox(kind: Literal["harness", "kernel"] = "harness") -> dict:
 @app.get("/api/sandbox/build")
 def build_status(kind: Literal["harness", "kernel"] = "harness") -> dict:
     return _build[kind]
+
+
+# ====================================================================== engine sign-in
+@app.get("/api/engines")
+def engines_status() -> dict:
+    return engine_auth.status(fresh=True)
+
+
+class ClaudeToken(BaseModel):
+    token: str
+
+
+@app.put("/api/engines/claude/token")
+def claude_token(body: ClaudeToken) -> dict:
+    try:
+        engine_auth.set_claude_token(body.token)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return engine_auth.status(fresh=True)
+
+
+@app.delete("/api/engines/claude/token")
+def claude_token_clear() -> dict:
+    engine_auth.clear_claude_token()
+    return engine_auth.status(fresh=True)
+
+
+@app.post("/api/engines/claude/test")
+def claude_test() -> dict:
+    ok, msg = engine_auth.claude_test()
+    return {"ok": ok, "message": msg}
+
+
+@app.post("/api/engines/codex/login")
+def codex_login() -> dict:
+    try:
+        return engine_auth.codex_login_start()
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/engines/codex/login")
+def codex_login_state() -> dict:
+    st = engine_auth.codex_login_state()
+    if st["state"] == "done":
+        st["status"] = engine_auth.status(fresh=True)["codex"]
+    return st
+
+
+@app.delete("/api/engines/codex/login")
+def codex_login_cancel() -> dict:
+    engine_auth.codex_login_cancel()
+    return engine_auth.codex_login_state()
+
+
+@app.post("/api/engines/codex/logout")
+def codex_logout() -> dict:
+    engine_auth.codex_logout()
+    return engine_auth.status(fresh=True)
 
 
 # ====================================================================== settings

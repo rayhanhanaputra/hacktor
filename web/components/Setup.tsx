@@ -51,13 +51,15 @@ export default function Setup({ compact = false, hasAudits = true }: { compact?:
 
   const steps: { ok: boolean; t: string; d: React.ReactNode; optional?: boolean }[] = [
     {
-      ok: h.engines.claude, t: "Claude Code CLI",
-      d: h.engines.claude ? "Found on PATH and used for the Claude stages." : "Install Claude Code and log in, then restart hacktor.",
+      ok: h.engines.claude && !!h.engine_login?.claude, t: "Claude Code",
+      d: !h.engines.claude ? "Install Claude Code on the server, then restart hacktor."
+        : h.engine_login?.claude ? "Installed and signed in." : <>Installed but not signed in. <Link href="/settings?tab=Engines">Sign in under Settings → Engines</Link>.</>,
     },
     {
-      ok: h.engines.codex, t: "Codex CLI",
-      d: h.engines.codex ? "Found on PATH. If Codex answers with a hardware-key / Daybreak error, run codex login with your hardware key."
-        : <>Install Codex and log in, or switch the routing to <b>Claude only</b> in Settings.</>,
+      ok: h.engines.codex && !!h.engine_login?.codex, t: "Codex",
+      d: !h.engines.codex ? <>Install Codex, or switch the routing to <b>Claude only</b> in Settings.</>
+        : h.engine_login?.codex ? "Installed and signed in. If Codex answers with a hardware-key / Daybreak error, sign in again with your hardware key."
+        : <>Installed but not signed in. <Link href="/settings?tab=Engines">Sign in under Settings → Engines</Link>, or switch the routing to <b>Claude only</b>.</>,
     },
     {
       ok: h.docker.ok, t: "Docker runtime",
