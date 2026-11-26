@@ -177,6 +177,7 @@ ok(st.max_parallel_runs == 3 and st.defaults.max_targets == 77 and st.defaults.c
 # completion use the same OpenAI-compatible endpoint.
 class GatewayHandler(BaseHTTPRequestHandler):
     seen = []
+    sse = False
 
     def do_GET(self):
         self.seen.append((self.path, self.headers.get("Authorization")))
@@ -188,6 +189,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         self.seen.append((self.path, self.headers.get("Authorization"), body))
+        if GatewayHandler.sse:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for part in ('{"choices":[{"delta":{"role":"assistant"}}]}', '{"choices":[{"delta":{"content":"{\\"give_"}}]}',
+                         '{"choices":[{"delta":{"content":"up\\":true}"}}]}', '{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}'):
+                self.wfile.write(b": keep-alive\n\n" + f"data: {part}\n\n".encode())
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         payload = {"choices": [{"message": {"content": '{"give_up":true}'}}],
                    "usage": {"prompt_tokens": 11, "completion_tokens": 3}}
         self.send_response(200)
@@ -219,6 +230,14 @@ ok(gateway_result.data["give_up"] and GatewayHandler.seen[-1][2]["model"] == "cx
    "gateway receives default model and relevant source")
 engines.ask(EngineSpec(engine="gateway", model="kr/other-model"), stage="screen", prompt_text="Screen", context=[], **gw_kw)
 ok(GatewayHandler.seen[-1][2]["model"] == "kr/other-model", "per-stage gateway model overrides the default")
+ok(GatewayHandler.seen[-1][2].get("stream") is True, "gateway requests a streamed response")
+GatewayHandler.sse = True
+sse_run = new_run()
+sse_res = engines.ask(EngineSpec(engine="gateway"), stage="validate", prompt_text="PoC", context=[], **{**gw_kw, "run_id": sse_run})
+GatewayHandler.sse = False
+ok(sse_res.data == {"give_up": True}, f"streamed gateway answer is reassembled ({sse_res.data})")
+ok(db.row("SELECT input_tokens, output_tokens FROM costs WHERE run_id=? AND engine='gateway'", (sse_run,)) == {"input_tokens": 7, "output_tokens": 2},
+   "token usage read from the final stream chunk")
 custom = PRESETS["cross"].model_copy(update={"screen": EngineSpec(engine="gateway", model="kr/other-model")})
 ok(RunConfig(routing=custom).uses_gateway() and not RunConfig().uses_gateway(), "routing detects gateway stages")
 ok(RunConfig(validate_gateway=True, gateway_model="cx/test-model").resolved_routing().validate.engine == "gateway",

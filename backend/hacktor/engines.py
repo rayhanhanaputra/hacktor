@@ -127,16 +127,51 @@ def gateway_request(gateway: GatewaySettings, key: str, path: str, payload: dict
     body = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=body,
                                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
-                                          "Accept": "application/json", "User-Agent": "curl/8.5.0"},
+                                          "Accept": "text/event-stream, application/json" if payload and payload.get("stream")
+                                          else "application/json", "User-Agent": "curl/8.5.0"},
                                  method="POST" if body is not None else "GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as response:
-            return json.load(response)
+            if payload and payload.get("stream") and "text/event-stream" in (response.headers.get("Content-Type") or ""):
+                return _read_stream(response, time.time() + timeout_s)
+            return json.load(response)  # also when a gateway ignores "stream" and answers in one piece
     except urllib.error.HTTPError as e:
         detail = e.read(500).decode("utf-8", "replace")
         raise _classify(detail, f"gateway HTTP {e.code}: {detail}") from e
     except (urllib.error.URLError, TimeoutError) as e:
         raise EngineError(f"gateway connection failed: {e}") from e
+
+
+def _read_stream(response, deadline: float) -> dict:
+    """Assemble an OpenAI-style SSE chat stream into the non-streaming response shape.
+    Streaming keeps bytes flowing, so a proxy in front of the gateway (Cloudflare closes
+    idle requests after 100-120 s, HTTP 524) doesn't cut off long answers."""
+    content, refusal, usage = [], [], {}
+    for raw in response:
+        if time.time() > deadline:
+            raise EngineTimeout("gateway: response stream exceeded the agent call timeout")
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue  # blank separators, ": keep-alive" comments, event: lines
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if chunk.get("error"):
+            err = chunk["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise _classify(str(msg), f"gateway stream error: {str(msg)[:500]}")
+        usage = chunk.get("usage") or usage
+        for ch in chunk.get("choices") or []:
+            delta = ch.get("delta") or ch.get("message") or {}
+            if delta.get("content"):
+                content.append(delta["content"])
+            if delta.get("refusal"):
+                refusal.append(delta["refusal"])
+    return {"choices": [{"message": {"content": "".join(content), "refusal": "".join(refusal) or None}}], "usage": usage}
 
 
 def gateway_models(gateway: GatewaySettings, key: str) -> list[str]:
@@ -182,6 +217,7 @@ def _gateway(spec: EngineSpec, run_id: int, stage: str, prompt_text: str, schema
     result = gateway_request(gw, settings.gateway_key(), "/chat/completions", {
         "model": model,
         "messages": [{"role": "system", "content": GUARD}, {"role": "user", "content": instruction}],
+        "stream": True, "stream_options": {"include_usage": True},
     }, timeout_s)
     elapsed = time.time() - start
     usage = result.get("usage") or {}
