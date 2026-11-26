@@ -1,0 +1,28 @@
+# runtime data: SQLite DB (findings, settings, password hashes, sessions), clones, PoC workdirs
+backend/data/
+*.db
+*.db-shm
+*.db-wal
+
+# secrets / local config
+.env
+.env.*
+*.pem
+*.key
+
+# python
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# node / next
+web/node_modules/
+web/.next/
+web/next-env.d.ts
+web/tsconfig.tsbuildinfo
+
+# os / editors
+.DS_Store
+.idea/
+.vscode/

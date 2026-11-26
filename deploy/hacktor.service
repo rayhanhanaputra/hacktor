@@ -1,0 +1,34 @@
+# systemd unit for hacktor.  Install:
+#   sudo cp deploy/hacktor.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now hacktor
+# Settings live in /etc/hacktor.env (see deploy/hacktor.env.example).
+[Unit]
+Description=hacktor vulnerability research dashboard
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hacktor
+Group=hacktor
+# docker group lets the service start PoC sandboxes
+SupplementaryGroups=docker
+WorkingDirectory=/opt/hacktor
+EnvironmentFile=/etc/hacktor.env
+# claude / codex / node installed under the hacktor user's home
+Environment=PATH=/home/hacktor/.local/bin:/home/hacktor/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/hacktor/start.sh
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=30
+
+# hardening (the service still needs to write its data dir and talk to docker)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/opt/hacktor -/home/hacktor/.claude -/home/hacktor/.claude.json -/home/hacktor/.codex -/home/hacktor/.cache -/home/hacktor/.npm -/home/hacktor/.local
+
+[Install]
+WantedBy=multi-user.target

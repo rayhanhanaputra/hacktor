@@ -1,0 +1,398 @@
+"""FastAPI backend for the dashboard.  Run:  uvicorn hacktor.api:app --port 8000"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import threading
+import time
+from contextlib import asynccontextmanager
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel
+
+from . import auth, db, engines, kernel, pipeline, report, sandbox, scheduler, settings
+from .config import BACKEND_DIR, PRESETS, REPOS_DIR, WORK_DIR
+from .repo import parse_github_url
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    db.init()
+    auth.init()
+    settings.load()
+    scheduler.start()
+    yield
+
+
+app = FastAPI(title="hacktor", lifespan=lifespan)
+
+PUBLIC = {"/api/auth/login", "/api/auth/status"}
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    """Every /api route needs a valid session, and state-changing requests need the
+    CSRF header. This is the real access control; the dashboard redirect is only UX."""
+    path = request.url.path
+    if path.startswith("/api/"):
+        if request.method not in ("GET", "HEAD", "OPTIONS") and \
+                request.headers.get(auth.CSRF_HEADER) != auth.CSRF_VALUE:
+            return JSONResponse({"detail": "missing CSRF header"}, status_code=403)
+        if path not in PUBLIC:
+            user = auth.session_user(request.cookies.get(auth.COOKIE))
+            if not user:
+                return JSONResponse({"detail": "not logged in"}, status_code=401)
+            request.state.user = user
+    response = await call_next(request)
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+# ====================================================================== auth
+class Credentials(BaseModel):
+    username: str
+    password: str
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for")
+    return xff.split(",")[0].strip() if xff else (request.client.host if request.client else "?")
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request) -> dict:
+    """Public: lets the login page say whether an account exists yet."""
+    return {"has_users": auth.user_count() > 0,
+            "logged_in": auth.session_user(request.cookies.get(auth.COOKIE)) is not None}
+
+
+@app.post("/api/auth/login")
+def auth_login(body: Credentials, request: Request, response: Response) -> dict:
+    ip = _client_ip(request)
+    keys = (f"user:{body.username.lower()}", f"ip:{ip}")
+    wait = auth.throttled(*keys)
+    if wait:
+        raise HTTPException(429, f"too many failed attempts; try again in {wait // 60 + 1} min")
+    res = auth.login(body.username.strip(), body.password, ip, request.headers.get("user-agent"))
+    if not res:
+        auth.record_failure(*keys)
+        raise HTTPException(401, "wrong username or password")
+    auth.clear_failures(*keys)
+    token, user = res
+    response.set_cookie(auth.COOKIE, token, max_age=auth.SESSION_TTL_S, httponly=True,
+                        secure=auth.secure_cookies(), samesite="lax", path="/")
+    return {"user": user}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response) -> dict:
+    auth.logout(request.cookies.get(auth.COOKIE))
+    response.delete_cookie(auth.COOKIE, path="/")
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request) -> dict:
+    return {"user": request.state.user}
+
+
+class PasswordChange(BaseModel):
+    current: str
+    new: str
+
+
+@app.post("/api/auth/password")
+def auth_password(body: PasswordChange, request: Request, response: Response) -> dict:
+    user = request.state.user
+    row = db.row("SELECT pw_hash FROM users WHERE id=?", (user["id"],))
+    if not row or not auth.verify_password(body.current, row["pw_hash"]):
+        raise HTTPException(400, "current password is wrong")
+    try:
+        auth.set_password(user["username"], body.new, create=False)  # also logs out all sessions
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    res = auth.login(user["username"], body.new, _client_ip(request), request.headers.get("user-agent"))
+    if res:
+        response.set_cookie(auth.COOKIE, res[0], max_age=auth.SESSION_TTL_S, httponly=True,
+                            secure=auth.secure_cookies(), samesite="lax", path="/")
+    return {"ok": True}
+
+
+JSON_COLS = ("config", "profile", "poc", "validation_log", "patch_review", "evidence", "triage", "revalidation")
+ROW_COLS = ("f.id, f.run_id, f.title, f.file, f.line, f.function, f.bug_class, f.severity, f.confidence, f.status, "
+            "f.found_by, f.screened_by, f.patch_status, f.review_status, f.duplicate_of, f.cvss, f.privilege, "
+            "f.created_at, substr(f.description, 1, 220) AS summary, r.repo_url, r.commit_sha, "
+            "json_extract(f.triage, '$.exploitability') AS exploitability, f.validation_mode")
+
+
+def _decode(r: dict[str, Any]) -> dict[str, Any]:
+    for k in JSON_COLS:
+        if k in r and isinstance(r[k], str):
+            try:
+                r[k] = json.loads(r[k])
+            except json.JSONDecodeError:
+                pass
+    return r
+
+
+# ====================================================================== system
+_build: dict[str, dict[str, Any]] = {k: {"running": False, "ok": None, "log": "", "started": None}
+                                      for k in ("harness", "kernel")}
+
+
+@app.get("/api/health")
+def health() -> dict:
+    ok, info = sandbox.docker_ok()
+    d = settings.load().defaults
+    runtimes = ""
+    if ok:
+        runtimes = subprocess.run(["docker", "info", "--format", "{{json .Runtimes}}"], capture_output=True, text=True).stdout
+    return {"engines": engines.available(),
+            "docker": {"ok": ok, "info": info, "image": d.sandbox_image, "image_built": ok and sandbox.image_ok(d.sandbox_image),
+                       "kernel_image": d.kernel_image, "kernel_image_built": ok and kernel.image_ok(d),
+                       "runtime": d.sandbox_runtime or "runc",
+                       "runtime_ok": not d.sandbox_runtime or (ok and f'"{d.sandbox_runtime}"' in runtimes)},
+            "sandbox_build": {k: {kk: vv for kk, vv in v.items() if kk != "log"} for k, v in _build.items()},
+            "presets": {k: v.model_dump() for k, v in PRESETS.items()}}
+
+
+@app.post("/api/sandbox/build")
+def build_sandbox(kind: Literal["harness", "kernel"] = "harness") -> dict:
+    ok, info = sandbox.docker_ok()
+    if not ok:
+        raise HTTPException(400, info)
+    st = _build[kind]
+    if st["running"]:
+        return {"started": False}
+    d = settings.load().defaults
+    img, ctxdir = (d.sandbox_image, BACKEND_DIR / "sandbox") if kind == "harness" else (d.kernel_image, BACKEND_DIR / "sandbox" / "kernel")
+
+    def go() -> None:
+        st.update(running=True, ok=None, log="", started=time.time())
+        p = subprocess.Popen(["docker", "build", "-t", img, str(ctxdir)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in p.stdout:  # type: ignore[union-attr]
+            st["log"] = (st["log"] + line)[-20000:]
+        st.update(running=False, ok=p.wait() == 0)
+
+    threading.Thread(target=go, daemon=True).start()
+    return {"started": True}
+
+
+@app.get("/api/sandbox/build")
+def build_status(kind: Literal["harness", "kernel"] = "harness") -> dict:
+    return _build[kind]
+
+
+# ====================================================================== settings
+@app.get("/api/settings")
+def get_settings() -> dict:
+    return settings.load().model_dump()
+
+
+@app.put("/api/settings")
+def put_settings(body: settings.AppSettings) -> dict:
+    try:
+        body.defaults.resolved_routing()
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return settings.save(body).model_dump()
+
+
+# ====================================================================== runs
+class NewRun(BaseModel):
+    repo_url: str
+    overrides: dict[str, Any] = {}
+
+
+def _enqueue(repo_url: str, overrides: dict[str, Any]) -> int:
+    try:
+        parse_github_url(repo_url.strip())
+        cfg = settings.run_config(overrides)
+        cfg.resolved_routing()
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return db.execute("INSERT INTO runs(repo_url, status, config, created_at) VALUES (?,?,?,?)",
+                      (repo_url.strip().rstrip("/"), "queued", cfg.model_dump_json(), time.time()))
+
+
+@app.post("/api/runs")
+def create_run(body: NewRun) -> dict:
+    return {"id": _enqueue(body.repo_url, body.overrides)}
+
+
+@app.get("/api/runs")
+def list_runs() -> list[dict]:
+    runs = db.rows("SELECT id, repo_url, commit_sha, status, stage, error, created_at, finished_at, config "
+                   "FROM runs ORDER BY id DESC LIMIT 500")
+    for r in runs:
+        r["preset"] = json.loads(r.pop("config")).get("preset")
+        r["cost_usd"] = db.run_cost(r["id"])
+        r["reproduced"] = db.row("SELECT COUNT(*) n FROM findings WHERE run_id=? AND status='reproduced'", (r["id"],))["n"]
+        r["findings"] = db.row("SELECT COUNT(*) n FROM findings WHERE run_id=? AND status NOT IN ('candidate','screened_out')",
+                               (r["id"],))["n"]
+    return runs
+
+
+@app.get("/api/runs/{rid}")
+def get_run(rid: int) -> dict:
+    r = db.row("SELECT * FROM runs WHERE id=?", (rid,))
+    if not r:
+        raise HTTPException(404, "audit not found")
+    _decode(r)
+    by_status = {x["status"]: x["n"] for x in
+                 db.rows("SELECT status, COUNT(*) n FROM findings WHERE run_id=? GROUP BY status", (rid,))}
+    total = sum(by_status.values())
+    screened_in = sum(by_status.get(s, 0) for s in ("kept_static", "kept", "not_reproduced", "reproduced", "duplicate"))
+    validated = sum(by_status.get(s, 0) for s in ("not_reproduced", "reproduced", "duplicate"))
+    repro = by_status.get("reproduced", 0) + by_status.get("duplicate", 0)
+    targets = db.row("SELECT COUNT(*) n FROM targets WHERE run_id=?", (rid,))["n"]
+    patched = db.row("SELECT COUNT(*) n FROM findings WHERE run_id=? AND status='reproduced' AND patch_status='verified'",
+                     (rid,))["n"]  # distinct patches: findings merged by shared fix count once
+    r["mode"] = (r.get("profile") or {}).get("kernel_tree") and "kernel-vm" or "harness"
+    r["funnel"] = [
+        {"stage": "scout", "label": "Targets", "n": targets},
+        {"stage": "analyst", "label": "Candidates", "n": total},
+        {"stage": "screen", "label": "Survived screen", "n": screened_in},
+        {"stage": "validate", "label": "Validated", "n": validated},
+        {"stage": "validate", "label": "Reproduced", "n": repro},
+        {"stage": "dedup", "label": "Unique", "n": by_status.get("reproduced", 0)},
+        {"stage": "triage", "label": "Exploitable", "n": db.row(
+            "SELECT COUNT(*) n FROM findings WHERE run_id=? AND status='reproduced' AND "
+            "json_extract(triage, '$.exploitability') IN ('likely','plausible')", (rid,))["n"]},
+        {"stage": "patch", "label": "Patch verified", "n": patched},
+    ]
+    r["by_status"] = by_status
+    r["found_by"] = db.rows("SELECT found_by, COUNT(*) n FROM findings WHERE run_id=? GROUP BY found_by", (rid,))
+    r["costs"] = db.rows("SELECT * FROM costs WHERE run_id=? ORDER BY stage, engine", (rid,))
+    r["cost_usd"] = db.run_cost(rid)
+    r["queue_position"] = (db.row("SELECT COUNT(*) n FROM runs WHERE status='queued' AND id<=?", (rid,))["n"]
+                           if r["status"] == "queued" else None)
+    r["targets"] = []
+    for t in db.rows("SELECT * FROM targets WHERE run_id=? ORDER BY priority DESC, id", (rid,)):
+        if t.get("analysis"):
+            t["analysis"] = json.loads(t["analysis"])
+        r["targets"].append(t)
+    return r
+
+
+@app.post("/api/runs/{rid}/cancel")
+def cancel_run(rid: int) -> dict:
+    r = db.row("SELECT status FROM runs WHERE id=?", (rid,))
+    if not r:
+        raise HTTPException(404)
+    if r["status"] == "queued":
+        db.update("runs", rid, status="cancelled", finished_at=time.time())
+        return {"cancelled": True}
+    return {"cancelled": pipeline.cancel(rid)}
+
+
+@app.post("/api/runs/{rid}/rerun")
+def rerun(rid: int) -> dict:
+    """Same repo, scope and limits, on the current HEAD (fresh clone)."""
+    r = db.row("SELECT repo_url, config FROM runs WHERE id=?", (rid,))
+    if not r:
+        raise HTTPException(404)
+    return {"id": _enqueue(r["repo_url"], json.loads(r["config"]))}
+
+
+@app.delete("/api/runs/{rid}")
+def delete_run(rid: int) -> dict:
+    r = db.row("SELECT status FROM runs WHERE id=?", (rid,))
+    if not r:
+        raise HTTPException(404)
+    if r["status"] in ("running", "queued"):
+        raise HTTPException(409, "cancel the audit before deleting it")
+    for t in ("findings", "targets", "events", "costs"):
+        db.execute(f"DELETE FROM {t} WHERE run_id=?", (rid,))
+    db.execute("DELETE FROM runs WHERE id=?", (rid,))
+    shutil.rmtree(WORK_DIR / str(rid), ignore_errors=True)
+    for p in REPOS_DIR.glob(f"{rid}-*"):
+        shutil.rmtree(p, ignore_errors=True)
+    return {"deleted": True}
+
+
+@app.get("/api/runs/{rid}/events")
+def events(rid: int, after: int = 0, limit: int = 500) -> list[dict]:
+    return db.rows("SELECT * FROM events WHERE run_id=? AND id>? ORDER BY id LIMIT ?", (rid, after, limit))
+
+
+@app.get("/api/runs/{rid}/findings")
+def run_findings(rid: int) -> list[dict]:
+    return db.rows(f"SELECT {ROW_COLS} FROM findings f JOIN runs r ON r.id=f.run_id WHERE f.run_id=? ORDER BY f.id", (rid,))
+
+
+# ====================================================================== findings
+@app.get("/api/findings")
+def all_findings(limit: int = 1000) -> list[dict]:
+    """Cross-audit vulnerability list (screened-out candidates excluded)."""
+    return db.rows(f"SELECT {ROW_COLS} FROM findings f JOIN runs r ON r.id=f.run_id "
+                   "WHERE f.status NOT IN ('candidate','screened_out') ORDER BY f.created_at DESC LIMIT ?", (limit,))
+
+
+@app.get("/api/stats")
+def stats() -> dict:
+    one = lambda sql: db.row(sql)["n"]  # noqa: E731
+    sev = db.rows("SELECT COALESCE(severity,'unrated') s, COUNT(*) n FROM findings "
+                  "WHERE status IN ('reproduced','kept','kept_static') GROUP BY s")
+    return {
+        "audits": one("SELECT COUNT(*) n FROM runs"),
+        "running": one("SELECT COUNT(*) n FROM runs WHERE status='running'"),
+        "queued": one("SELECT COUNT(*) n FROM runs WHERE status='queued'"),
+        "repos": one("SELECT COUNT(DISTINCT repo_url) n FROM runs"),
+        "candidates": one("SELECT COUNT(*) n FROM findings"),
+        "open": one("SELECT COUNT(*) n FROM findings WHERE status IN ('reproduced','kept','kept_static') "
+                    "AND review_status NOT IN ('rejected','reported')"),
+        "reproduced": one("SELECT COUNT(*) n FROM findings WHERE status='reproduced'"),
+        "patched": one("SELECT COUNT(*) n FROM findings WHERE patch_status='verified'"),
+        "needs_review": one("SELECT COUNT(*) n FROM findings WHERE status IN ('reproduced','kept','kept_static') "
+                            "AND review_status='unreviewed'"),
+        "reported": one("SELECT COUNT(*) n FROM findings WHERE review_status='reported'"),
+        "cost_usd": db.row("SELECT COALESCE(SUM(usd),0) n FROM costs")["n"],
+        "by_severity": {r["s"]: r["n"] for r in sev},
+    }
+
+
+@app.get("/api/findings/{fid}")
+def finding(fid: int) -> dict:
+    f = db.row("SELECT * FROM findings WHERE id=?", (fid,))
+    if not f:
+        raise HTTPException(404, "vulnerability not found")
+    f = _decode(f)
+    f["run"] = db.row("SELECT id, repo_url, commit_sha FROM runs WHERE id=?", (f["run_id"],))
+    return f
+
+
+@app.get("/api/findings/{fid}/report", response_class=PlainTextResponse)
+def finding_report(fid: int) -> PlainTextResponse:
+    try:
+        text, name = report.build(fid)
+    except KeyError:
+        raise HTTPException(404)
+    return PlainTextResponse(text, media_type="text/markdown; charset=utf-8",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.post("/api/findings/{fid}/revalidate")
+def revalidate(fid: int) -> dict:
+    f = db.row("SELECT revalidation FROM findings WHERE id=?", (fid,))
+    if not f:
+        raise HTTPException(404)
+    cur = json.loads(f["revalidation"]) if f["revalidation"] else {}
+    if cur.get("state") == "running" and time.time() - cur.get("at", 0) < 4 * 3600:
+        return {"started": False}
+    threading.Thread(target=pipeline.revalidate, args=(fid,), daemon=True).start()
+    return {"started": True}
+
+
+class Review(BaseModel):
+    review_status: Literal["unreviewed", "confirmed", "rejected", "reported"]
+    review_notes: str | None = None
+
+
+@app.patch("/api/findings/{fid}")
+def review(fid: int, body: Review) -> dict:
+    db.update("findings", fid, review_status=body.review_status, review_notes=body.review_notes)
+    return {"ok": True}
