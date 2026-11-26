@@ -1,6 +1,8 @@
 """FastAPI backend for the dashboard.  Run:  uvicorn hacktor.api:app --port 8000"""
 from __future__ import annotations
 
+import csv
+import io
 import json
 import shutil
 import subprocess
@@ -13,8 +15,8 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
-from . import auth, db, engines, kernel, pipeline, report, sandbox, scheduler, settings
-from .config import BACKEND_DIR, PRESETS, REPOS_DIR, WORK_DIR
+from . import auth, db, engines, kernel, notify, pipeline, report, sandbox, scheduler, settings
+from .config import BACKEND_DIR, DB_PATH, PRESETS, REPOS_DIR, WORK_DIR
 from .repo import parse_github_url
 
 
@@ -283,8 +285,9 @@ def cancel_run(rid: int) -> dict:
     r = db.row("SELECT status FROM runs WHERE id=?", (rid,))
     if not r:
         raise HTTPException(404)
-    if r["status"] == "queued":
-        db.update("runs", rid, status="cancelled", finished_at=time.time())
+    # compare-and-set so a queued audit the scheduler is starting right now isn't left running
+    if r["status"] == "queued" and db.execute_count(
+            "UPDATE runs SET status='cancelled', finished_at=? WHERE id=? AND status='queued'", (time.time(), rid)):
         return {"cancelled": True}
     return {"cancelled": pipeline.cancel(rid)}
 
@@ -355,6 +358,72 @@ def stats() -> dict:
     }
 
 
+EXPORT_COLS = ["id", "run_id", "repo_url", "commit_sha", "title", "file", "line", "function", "bug_class", "severity",
+               "cvss", "cvss_vector", "privilege", "confidence", "status", "exploitability", "found_by", "screened_by",
+               "patch_status", "review_status", "review_notes", "duplicate_of", "created_at", "description"]
+SARIF_LEVEL = {"critical": "error", "high": "error", "medium": "warning", "low": "note", "info": "note"}
+
+
+@app.get("/api/findings/export")
+def export_findings(format: Literal["csv", "json", "sarif"] = "csv", run_id: int | None = None,
+                    include_all: bool = False) -> Response:
+    """Every finding (or one audit's) as CSV, JSON or SARIF 2.1.0 (GitHub code scanning,
+    DefectDojo, IDEs). Screened-out candidates are left out unless include_all=1."""
+    where, args = [], []
+    if run_id is not None:
+        where.append("f.run_id=?")
+        args.append(run_id)
+    if not include_all:
+        where.append("f.status NOT IN ('candidate','screened_out')")
+    rows = db.rows("SELECT f.*, r.repo_url, r.commit_sha, json_extract(f.triage, '$.exploitability') AS exploitability "
+                   "FROM findings f JOIN runs r ON r.id=f.run_id" + (" WHERE " + " AND ".join(where) if where else "")
+                   + " ORDER BY f.id", tuple(args))
+    stamp = time.strftime("%Y%m%d-%H%M")
+    name = f"hacktor-findings{'-run' + str(run_id) if run_id is not None else ''}-{stamp}"
+    if format == "csv":
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=EXPORT_COLS, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            # neutralise spreadsheet formulas in model-written text (CSV injection)
+            w.writerow({k: ("'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@") else v) for k, v in r.items()})
+        return Response(buf.getvalue(), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
+    if format == "json":
+        body = [_decode({k: r[k] for k in r}) for r in rows]
+        return Response(json.dumps(body, indent=1, default=str), media_type="application/json",
+                        headers={"Content-Disposition": f'attachment; filename="{name}.json"'})
+    by_repo: dict[tuple[str, str | None], list[dict]] = {}
+    for r in rows:
+        by_repo.setdefault((r["repo_url"], r["commit_sha"]), []).append(r)
+    sarif_runs = []
+    for (repo, sha), items in by_repo.items():
+        rules: dict[str, dict] = {}
+        results = []
+        for r in items:
+            rid = "".join(c if c.isalnum() else "-" for c in (r["bug_class"] or "finding").lower()).strip("-") or "finding"
+            rules.setdefault(rid, {"id": rid, "name": r["bug_class"] or "finding",
+                                   "shortDescription": {"text": r["bug_class"] or "finding"}})
+            loc: dict[str, Any] = {"artifactLocation": {"uri": r["file"] or ""}}
+            if r["line"]:
+                loc["region"] = {"startLine": int(r["line"])}
+            results.append({
+                "ruleId": rid, "level": SARIF_LEVEL.get(r["severity"] or "", "warning"),
+                "message": {"text": f"{r['title']}\n\n{r['description'] or ''}"},
+                "locations": [{"physicalLocation": loc}],
+                "partialFingerprints": {"hacktor/v1": r["dedup_key"] or f"{r['file']}:{r['function']}:{rid}"},
+                "properties": {k: r[k] for k in ("id", "status", "cvss", "cvss_vector", "privilege", "confidence",
+                                                 "exploitability", "patch_status", "review_status", "found_by")},
+            })
+        run: dict[str, Any] = {"tool": {"driver": {"name": "hacktor", "rules": list(rules.values())}}, "results": results}
+        if sha:
+            run["versionControlProvenance"] = [{"repositoryUri": repo, "revisionId": sha}]
+        sarif_runs.append(run)
+    doc = {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": sarif_runs}
+    return Response(json.dumps(doc, indent=1), media_type="application/sarif+json",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.sarif"'})
+
+
 @app.get("/api/findings/{fid}")
 def finding(fid: int) -> dict:
     f = db.row("SELECT * FROM findings WHERE id=?", (fid,))
@@ -394,5 +463,92 @@ class Review(BaseModel):
 
 @app.patch("/api/findings/{fid}")
 def review(fid: int, body: Review) -> dict:
+    if not db.row("SELECT id FROM findings WHERE id=?", (fid,)):
+        raise HTTPException(404, "vulnerability not found")
     db.update("findings", fid, review_status=body.review_status, review_notes=body.review_notes)
     return {"ok": True}
+
+
+# ====================================================================== notifications
+@app.post("/api/notify/test")
+def notify_test() -> dict:
+    if not settings.load().notify.enabled():
+        raise HTTPException(400, "no notification channel configured (save the settings first)")
+    errors = notify.send_now("hacktor: test notification. If you can read this, notifications work.", "test")
+    if errors:
+        raise HTTPException(502, "; ".join(errors))
+    return {"ok": True}
+
+
+# ====================================================================== storage
+def _du(path) -> int:
+    """Bytes used under path (du is much faster than os.walk on a kernel tree)."""
+    if not path.exists():
+        return 0
+    r = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True, timeout=300)
+    try:
+        return int(r.stdout.split()[0]) * 1024
+    except (IndexError, ValueError):
+        return 0
+
+
+def _active_runs() -> set[int]:
+    return {r["id"] for r in db.rows("SELECT id FROM runs WHERE status IN ('running','queued')")}
+
+
+def _clones() -> list[tuple[int, Any]]:
+    out = []
+    for p in REPOS_DIR.glob("*-*"):
+        try:
+            out.append((int(p.name.split("-", 1)[0]), p))
+        except ValueError:
+            pass
+    return out
+
+
+@app.get("/api/storage")
+def storage() -> dict:
+    ok, _ = sandbox.docker_ok()
+    active = _active_runs()
+    clones = _clones()
+    return {
+        "db_bytes": sum(_du(p) for p in (DB_PATH, DB_PATH.with_name(DB_PATH.name + "-wal"))),
+        "work_bytes": _du(WORK_DIR),
+        "repos_bytes": _du(REPOS_DIR),
+        "clones": len(clones),
+        "removable_clones": sum(1 for rid, _ in clones if rid not in active),
+        "kernel_volumes": kernel.volumes() if ok else [],
+        "docker": ok,
+    }
+
+
+class Prune(BaseModel):
+    clones: bool = True
+    kernel_volumes: bool = False
+
+
+@app.post("/api/storage/prune")
+def prune(body: Prune) -> dict:
+    """Free disk: clones of finished audits, work dirs of deleted audits, and (optionally)
+    the kernel source/build cache volumes, which are rebuilt on demand."""
+    active = _active_runs()
+    known = {r["id"] for r in db.rows("SELECT id FROM runs")}
+    removed_clones = 0
+    if body.clones:
+        for rid, p in _clones():
+            if rid not in active:
+                shutil.rmtree(p, ignore_errors=True)
+                removed_clones += 1
+        for p in WORK_DIR.glob("*"):
+            if p.name.isdigit() and int(p.name) not in known:
+                shutil.rmtree(p, ignore_errors=True)
+    vols: dict[str, list[str]] = {"removed": [], "in_use": []}
+    if body.kernel_volumes:
+        if db.row("SELECT COUNT(*) n FROM runs WHERE status='running'")["n"]:
+            raise HTTPException(409, "an audit is running; prune kernel caches when nothing runs")
+        ok, info = sandbox.docker_ok()
+        if not ok:
+            raise HTTPException(400, info)
+        removed, busy = kernel.prune_volumes()
+        vols = {"removed": removed, "in_use": busy}
+    return {"removed_clones": removed_clones, "kernel_volumes": vols}

@@ -7,6 +7,7 @@ validating a true one).
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -18,13 +19,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from . import db, engines, kernel, repo as repomod, sandbox, schemas
-from .config import WORK_DIR, EngineSpec, Routing, RunConfig, cross_of
+from . import db, engines, kernel, notify, procs, repo as repomod, sandbox, schemas
+from .config import REPOS_DIR, WORK_DIR, EngineSpec, Routing, RunConfig, cross_of
 
 SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, None: 5}
 CONF_RANK = {"high": 0, "medium": 1, "low": 2, None: 3}
 
 _cancel: dict[int, threading.Event] = {}
+RETRY_BASE_S = 30  # first retry after a transient engine error; x3 each time, x2 for rate limits
+
+
+def _rel(p: str) -> str:
+    """Normalise an agent-reported path to repo-relative ('./a/b.c' -> 'a/b.c'). Not lstrip('./'),
+    which would also eat the dot of '.github/...' or '../'."""
+    p = p.strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
 
 
 class Cancelled(Exception):
@@ -48,8 +59,12 @@ class Ctx:
     blocked: dict[str, str] = field(default_factory=dict)   # engine -> reason
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
+    def cancelled(self) -> bool:
+        ev = _cancel.get(self.run_id)
+        return bool(ev and ev.is_set())
+
     def check(self) -> None:
-        if _cancel.get(self.run_id, threading.Event()).is_set():
+        if self.cancelled():
             raise Cancelled()
         if db.run_cost(self.run_id) >= self.cfg.run_budget_usd:
             raise BudgetExceeded(f"run budget ${self.cfg.run_budget_usd:.2f} reached")
@@ -90,11 +105,28 @@ class Ctx:
         return EngineSpec(engine=other)  # type: ignore[arg-type]
 
     def _ask(self, stage, spec, prompt_text, schema, tag) -> engines.AgentResult:
-        return engines.ask(
-            spec, run_id=self.run_id, stage=stage, prompt_text=prompt_text, schema=schema,
-            repo_dir=self.repo, workspace=self.work / "agents" / stage / tag, codex=self.cfg.codex,
-            budget_usd=self.cfg.per_call_budget_usd, timeout_s=self.cfg.agent_timeout_s,
-        )
+        """One engine call, retried with backoff on transient errors (network, 5xx, overloaded,
+        rate limits). Policy blocks and timeouts are not retried."""
+        tries = self.cfg.agent_retries
+        for i in range(tries + 1):
+            try:
+                return engines.ask(
+                    spec, run_id=self.run_id, stage=stage, prompt_text=prompt_text, schema=schema,
+                    repo_dir=self.repo, workspace=self.work / "agents" / stage / tag, codex=self.cfg.codex,
+                    budget_usd=self.cfg.per_call_budget_usd, timeout_s=self.cfg.agent_timeout_s,
+                )
+            except (engines.EngineBlocked, engines.EngineTimeout):
+                raise
+            except engines.EngineError as e:
+                self.check()  # killed by Cancel / budget gone: report that, not the engine error
+                if i == tries:
+                    raise
+                wait = RETRY_BASE_S * 3 ** i * (2 if isinstance(e, engines.EngineRateLimited) else 1)
+                self.log(stage, f"{spec_label(spec)} [{tag}] failed ({str(e)[:200]}); retry {i + 1}/{tries} in {wait}s", "warn")
+                ev = _cancel.get(self.run_id)
+                if ev.wait(wait) if ev else time.sleep(wait):
+                    raise Cancelled()
+        raise AssertionError("unreachable")
 
     def pmap(self, stage: str, fn: Callable[[Any], None], items: Iterable[Any], workers: int | None = None) -> None:
         items = list(items)
@@ -108,7 +140,10 @@ class Ctx:
                         other.cancel()
                     raise
                 except Exception as e:  # one bad item must not kill the stage
-                    self.log(stage, f"item failed: {e}", "error")
+                    if not self.cancelled():  # after Cancel, killed calls fail; that's not news
+                        self.log(stage, f"item failed: {e}", "error")
+        if self.cancelled():
+            raise Cancelled()
 
 
 def spec_label(s: EngineSpec) -> str:
@@ -124,11 +159,26 @@ def start(run_id: int) -> threading.Thread:
 
 
 def cancel(run_id: int) -> bool:
+    """Stop an audit now: flag it, then kill its agent processes and sandbox containers
+    (otherwise an in-flight agent call could keep running, and billing, for up to agent_timeout_s)."""
     ev = _cancel.get(run_id)
     if ev:
         ev.set()
+        procs.kill(run_id)
         return True
     return False
+
+
+def _cleanup(run_id: int, cfg: RunConfig) -> None:
+    """Free disk after an audit: the clone (GBs for kernels/browsers), agent workspaces and
+    patched-source copies. PoCs, logs and everything in the DB are kept."""
+    if not cfg.keep_clone:
+        for p in REPOS_DIR.glob(f"{run_id}-*"):
+            shutil.rmtree(p, ignore_errors=True)
+    work = WORK_DIR / str(run_id)
+    shutil.rmtree(work / "agents", ignore_errors=True)
+    for t in (work / "patch").glob("f*/tree"):
+        shutil.rmtree(t, ignore_errors=True)
 
 
 def run(run_id: int) -> None:
@@ -138,6 +188,9 @@ def run(run_id: int) -> None:
     ctx.work = WORK_DIR / str(run_id)
     ctx.repo_url = r["repo_url"]
     db.update("runs", run_id, status="running")
+    if cfg.uses_codex() and not cfg.codex.priced():
+        ctx.log("run", "Codex prices are 0 (Settings → Codex), so Codex spend is NOT counted toward "
+                       f"the ${cfg.run_budget_usd:.0f} audit budget; only Claude spend is.", "warn")
     stages: list[tuple[str, Callable[[Ctx], None]]] = [
         ("clone", stage_clone), ("scout", stage_scout), ("analyst", stage_analyst),
         ("screen", stage_screen), ("validate", stage_validate), ("dedup", stage_dedup),
@@ -163,6 +216,12 @@ def run(run_id: int) -> None:
         db.update("runs", run_id, status="failed", error=str(e)[:1000], finished_at=time.time())
     finally:
         _cancel.pop(run_id, None)
+        procs.forget(run_id)
+        try:
+            _cleanup(run_id, cfg)
+        except Exception as e:
+            ctx.log("run", f"cleanup failed: {e}", "warn")
+        notify.run_finished(run_id)
 
 
 # ============================================================================ clone
@@ -202,7 +261,7 @@ def stage_scout(ctx: Ctx) -> None:
         res = ctx.ask("scout", spec, engines.prompt("scout", files=listing), schemas.SCOUT, f"b{i}")
         with lock:
             for t in res.data.get("targets", []):
-                p = t["path"].lstrip("./")
+                p = _rel(t["path"])
                 if not (ctx.repo / p).is_file():
                     continue
                 if p not in picked or t["priority"] > picked[p]["priority"]:
@@ -273,7 +332,7 @@ def stage_analyst(ctx: Ctx) -> None:
             for s, cands in results:
                 for c in cands:
                     n += 1
-                    all_cands.append({**c, "file": c["file"].lstrip("./"), "found_by": {s.engine}, "target_id": t["id"]})
+                    all_cands.append({**c, "file": _rel(c["file"]), "found_by": {s.engine}, "target_id": t["id"]})
         db.update("targets", t["id"], status="analyzed" if results else "failed", analysis=analysis)
         ctx.log("analyst", f"{t['path']}: {n} raw candidates")
 
@@ -330,7 +389,7 @@ def stage_screen(ctx: Ctx) -> None:
         status = "screened_out" if d["verdict"] == "drop" else ("kept" if d["sanitizer_detectable"] else "kept_static")
         db.update("findings", f["id"], status=status, screen_reason=d["reason"], severity=d["severity"],
                   cvss=d.get("cvss_score"), cvss_vector=d.get("cvss_vector"), privilege=d.get("attacker_privilege"),
-                  screened_by=spec_label(spec), file=d["file"] or f["file"], line=d["line"],
+                  screened_by=spec_label(spec), file=_rel(d["file"]) if d["file"] else f["file"], line=d["line"],
                   function=d["function"] or f["function"])
 
     ctx.pmap("screen", one, cands)
@@ -406,9 +465,10 @@ def _run_attempt(ctx: Ctx, f: dict, adir: Path, d: dict, src_repo: Path | None =
     verification and revalidation so all three judge the same way."""
     if ctx.mode == "kernel-vm":
         vol = kernel.ensure_build(ctx.cfg, ctx.repo_url, commit or ctx.commit, d.get("kernel_config") or [],
-                                  lambda m: ctx.log("validate", f"#{f['id']}: {m}"), patch=patch, work=ctx.work)
-        return kernel.run_poc(ctx.cfg, vol, adir, d["build_cmd"])
-    return sandbox.run(ctx.cfg, src_repo or ctx.repo, adir, d["build_cmd"], d["run_cmd"])
+                                  lambda m: ctx.log("validate", f"#{f['id']}: {m}"), patch=patch, work=ctx.work,
+                                  run_id=ctx.run_id)
+        return kernel.run_poc(ctx.cfg, vol, adir, d["build_cmd"], run_id=ctx.run_id)
+    return sandbox.run(ctx.cfg, src_repo or ctx.repo, adir, d["build_cmd"], d["run_cmd"], run_id=ctx.run_id)
 
 
 def _verdict(sr: sandbox.SandboxResult, f: dict, expected: list[str]) -> tuple[bool, str]:
@@ -465,6 +525,7 @@ def _validate_one(ctx: Ctx, f: dict, prof: dict) -> None:
                       poc={"files": d["files"], "build_cmd": d["build_cmd"], "run_cmd": d["run_cmd"],
                            "expected_frames": d["expected_frames"], "kernel_config": d.get("kernel_config") or [],
                            "mode": ctx.mode, "dir": str(adir)})
+            notify.reproduced(f["id"])
             return
     db.update("findings", f["id"], status="not_reproduced", validation_log=attempts, validation_mode=ctx.mode)
 
@@ -560,6 +621,50 @@ def _distinct_patches(ctx: Ctx) -> None:
         ctx.log("patch", f"{merged} finding(s) share a fix with another finding → merged ({len(seen)} distinct patches)")
 
 
+MAX_COPY_FILES = 20000
+
+
+def _copy_dir(src: Path, dst: Path) -> None:
+    n = sum(len(fs) for _, _, fs in os.walk(src))
+    if n > MAX_COPY_FILES:
+        raise ValueError(f"patch adds a file under {src.name or 'the repository root'}, which would mean copying "
+                         f"{n} files to test it; verify this patch manually")
+    shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+
+
+def _patch_tree(repo: Path, tree: Path, touched: list[str]) -> tuple[dict[str, Path], bool]:
+    """Prepare `tree` so the diff can be applied to it. Returns (overlays, whole_repo).
+
+    Existing files are copied one by one and each mounted over /src/<file>. A file the patch
+    creates can't be mounted on its own (the mount point would have to be created inside the
+    read-only /src), so its nearest existing directory is copied and mounted instead; if that
+    is the repository root, the (small) repository is copied whole and used as /src."""
+    dirs: set[str] = set()
+    for rel in touched:
+        if (repo / rel).is_file():
+            continue
+        if (repo / rel).exists():
+            raise ValueError(f"diff touches {rel}, which is not a regular file")
+        parent = Path(rel).parent
+        while str(parent) != "." and not (repo / parent).is_dir():
+            parent = parent.parent
+        dirs.add(str(parent))
+    if "." in dirs:
+        _copy_dir(repo, tree)
+        return {}, True
+    dirs = {d for d in dirs if not any(d != o and d.startswith(o + "/") for o in dirs)}
+    overlays: dict[str, Path] = {}
+    for d in sorted(dirs):
+        _copy_dir(repo / d, tree / d)
+        overlays[d] = tree / d
+    for rel in touched:
+        if (repo / rel).is_file() and not any(rel.startswith(d + "/") for d in dirs):
+            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(repo / rel, tree / rel)
+            overlays[rel] = tree / rel
+    return overlays, False
+
+
 def _patch_one(ctx: Ctx, f: dict) -> None:
     poc = json.loads(f["poc"])
     p = engines.prompt("patch", finding=_finding_brief(f), sanitizer=(f["sanitizer_report"] or "")[-6000:])
@@ -587,15 +692,16 @@ def _patch_one(ctx: Ctx, f: dict) -> None:
             ctx.log("patch", f"#{f['id']}: {str(e)[:200]}", "warn")
             return
     else:
-        # apply to copies of just the touched files, mount them over /src
+        # apply to copies of just the touched files (or, for new files, their nearest existing
+        # directory) and mount those over the read-only /src
         tree = pdir / "tree"
         tree.mkdir(parents=True)
-        for rel in touched:
-            if not (ctx.repo / rel).is_file():
-                db.update("findings", f["id"], patch_status="failed", patch_review={"error": f"diff touches a missing file: {rel}"})
-                return
-            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ctx.repo / rel, tree / rel)
+        try:
+            overlays, whole = _patch_tree(ctx.repo, tree, touched)
+        except ValueError as e:
+            db.update("findings", f["id"], patch_status="failed", patch_review={"error": str(e)})
+            ctx.log("patch", f"#{f['id']}: {e}", "warn")
+            return
         (pdir / "fix.diff").write_text(diff if diff.endswith("\n") else diff + "\n")
         ap = None
         for strip in ("-p1", "-p0"):
@@ -608,7 +714,8 @@ def _patch_one(ctx: Ctx, f: dict) -> None:
                       patch_review={"error": "diff does not apply", "output": ((ap.stdout + ap.stderr) if ap else "")[-2000:]})
             ctx.log("patch", f"#{f['id']}: diff does not apply", "warn")
             return
-        sr = sandbox.run(ctx.cfg, ctx.repo, rerun, poc["build_cmd"], poc["run_cmd"], overlays={rel: tree / rel for rel in touched})
+        sr = sandbox.run(ctx.cfg, tree if whole else ctx.repo, rerun, poc["build_cmd"], poc["run_cmd"],
+                         overlays=overlays, run_id=ctx.run_id)
 
     fixed = "[[BUILD_FAILED]]" not in sr.output and not sr.sanitizer and not sr.timed_out
     review: dict[str, Any] = {"poc_rerun": "crash gone" if fixed else
@@ -647,14 +754,14 @@ def revalidate(fid: int) -> None:
         path, sha = repomod.clone_to(r["repo_url"], work / "repo", sub_cfg)
         out["sha"] = sha
         out["same_commit"] = sha == r["commit_sha"]
-        old = (repomod.REPOS_DIR.glob(f"{r['id']}-*"))
-        old_repo = next(old, None)
         new_file = path / f["file"]
         if not new_file.exists():
             out.update(state="done", result="file_gone", detail=f"{f['file']} no longer exists on the latest commit")
             return
-        if old_repo and (old_repo / f["file"]).exists():
-            out["file_changed"] = (old_repo / f["file"]).read_bytes() != new_file.read_bytes()
+        if r["commit_sha"]:
+            changed = False if sha == r["commit_sha"] else repomod.file_changed_since(path, r["commit_sha"], f["file"])
+            if changed is not None:
+                out["file_changed"] = changed
         if not poc:
             out.update(state="done", result="no_poc",
                        detail="no stored PoC (finding was not reproduced); compare the source manually")

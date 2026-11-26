@@ -7,7 +7,9 @@
   SHA-256 is stored, so a leaked database does not leak live sessions.
 * CSRF: state-changing /api requests must carry `X-Requested-With: hacktor`. A
   cross-site page cannot set that header without a CORS preflight, which we refuse.
-* Brute force: failed logins are throttled per username and per client address.
+* Brute force: failed logins are throttled per client address (8 per 15 min). The
+  per-username limit is much higher (60 per 15 min) so a stranger can't lock the owner
+  out by typing wrong passwords; scrypt + a 12-character minimum make that rate useless.
 """
 from __future__ import annotations
 
@@ -133,11 +135,12 @@ def _bootstrap_from_env() -> None:
 # ------------------------------------------------------------------ throttling
 _fail: dict[str, deque] = defaultdict(deque)
 _lock = threading.Lock()
-WINDOW_S, MAX_FAILS = 15 * 60, 8
+WINDOW_S = 15 * 60
+MAX_FAILS = {"ip": 8, "user": 60}
 
 
 def throttled(*keys: str) -> int:
-    """Seconds to wait if any key has too many recent failures, else 0."""
+    """Seconds to wait if any key ('ip:...' / 'user:...') has too many recent failures, else 0."""
     now = time.time()
     with _lock:
         wait = 0
@@ -145,8 +148,10 @@ def throttled(*keys: str) -> int:
             q = _fail[k]
             while q and q[0] < now - WINDOW_S:
                 q.popleft()
-            if len(q) >= MAX_FAILS:
-                wait = max(wait, int(q[0] + WINDOW_S - now) + 1)
+            if len(q) >= MAX_FAILS.get(k.split(":", 1)[0], 8):
+                wait = max(wait, int(q[-MAX_FAILS.get(k.split(":", 1)[0], 8)] + WINDOW_S - now) + 1)
+            if not q:
+                _fail.pop(k, None)
         return wait
 
 

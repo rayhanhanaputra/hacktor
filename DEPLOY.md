@@ -93,3 +93,12 @@ Audits that are running during a restart are marked as interrupted; use **Re-run
 ```bash
 cd /opt/hacktor/backend && .venv/bin/pip install -r requirements-dev.txt && .venv/bin/python tests/run_all.py
 ```
+On the server, run them as the `hacktor` user after building the sandbox image: the Docker test then
+checks that PoCs can build inside the sandbox under that user's uid. CI (`.github/workflows/ci.yml`)
+runs the same tests, plus the dashboard type-check, lint and build, on every push.
+
+## Notifications and disk
+
+Settings → **Notifications**: a Slack/Discord webhook or a Telegram bot, for finished audits and
+reproduced vulnerabilities. Set `HACKTOR_PUBLIC_URL` so the messages link to the dashboard.
+Settings → **Storage** shows disk use and deletes old clones and kernel build caches.

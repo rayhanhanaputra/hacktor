@@ -126,23 +126,28 @@ The FastAPI backend always binds to `127.0.0.1:8000`; only the dashboard server 
 - Every `/api` route requires a session (enforced in the backend, not just the UI).
   State-changing requests also need the `X-Requested-With: hacktor` header (CSRF), and there
   is no CORS.
-- Failed logins are throttled per username and per client address.
+- Failed logins are throttled per client address (8 per 15 min). The per-username limit is
+  much higher (60 per 15 min) so a stranger can't lock the owner out with wrong passwords.
 
 ## Using it
 
 - **New audit**: GitHub URL, optional sub-path scope and branch, engine routing, limits.
   Audits queue; **Settings → General → Audits at the same time** controls concurrency.
 - **Vulnerabilities**: every screened-in finding across audits, with filters (status,
-  minimum CVSS, patch available, found by both engines).
+  minimum CVSS, patch available, found by both engines), and **export** as CSV, JSON or
+  SARIF 2.1.0 (GitHub code scanning, DefectDojo, IDEs). Each audit page exports its own findings.
 - **Vulnerability page**:
   - **Risks**: root cause (source → control → sink), exploitability assessment, counterevidence.
   - **Solution**: verified patch and its adversarial review.
   - **Proof of concept**: every attempt with its output.
   - Sidebar: Details, Timeline, **Revalidate on latest**, human review, and **Export report**.
 - **Audit page**: live stage progress, funnel, spend by stage and engine, targets with each
-  analyst's threat model, activity log, **Re-run on latest**, **Delete**.
+  analyst's threat model, activity log, **Re-run on latest**, **Delete**. **Cancel** stops
+  at once: it kills the audit's Claude/Codex processes and removes its sandbox containers.
 - **Settings**: routing, limits and budgets, privilege gate, validation mode (auto / harness /
-  KASAN VM), gVisor runtime, Codex cyber program and price table, account password.
+  KASAN VM), gVisor runtime, Codex cyber program and price table, **Notifications** (webhook
+  for Slack/Discord, or Telegram: audit finished, vulnerability reproduced), **Storage** (disk
+  usage, delete old clones and kernel caches), account password.
 
 ## Scoping huge projects
 
@@ -165,7 +170,18 @@ QEMU TCG (slower). On x86_64 Linux hosts with `/dev/kvm` it uses KVM.
 `max_targets`, `max_validate` and `max_patch` cap the funnel. `validate_attempts` and
 `validate_timeout_s` are the give-up conditions. `per_call_budget_usd` is passed to
 `claude --max-budget-usd`, and `run_budget_usd` stops scheduling new work. Codex reports
-tokens only, so set its price table in Settings to count it toward the budget.
+tokens only, so set its price table in Settings to count it toward the budget (until then
+each audit logs a warning that only Claude spend is counted).
+
+Transient engine errors (network, 5xx, overloaded, rate limits) are retried with backoff
+(`agent_retries`, default 2: after 30 s and 90 s, doubled for rate limits). Timeouts and
+account blocks are not retried; a blocked engine's stages move to the other engine.
+
+## Disk
+
+After an audit, its clone and agent workspaces are deleted (set **Keep the cloned repository**
+in Settings → Storage to keep them). PoCs, logs and findings stay. Kernel source/KASAN build
+volumes are kept as a cache; delete them from Settings → Storage when disk runs low.
 
 ## Safety model (the repository under audit is untrusted)
 
@@ -173,7 +189,8 @@ tokens only, so set its price table in Settings to count it toward the budget.
   run from a neutral workspace, so a planted `CLAUDE.md`/`AGENTS.md` isn't loaded, along with
   `--setting-sources user` (no repo hooks), `--strict-mcp-config`, and git hooks disabled.
 - **Only the orchestrator executes code**, and only in containers: no network, read-only
-  source, all capabilities dropped, non-root, memory/CPU/pid limits, optional gVisor. Kernel
+  source, all capabilities dropped, non-root (the service user's uid, so the PoC can write to
+  its bind-mounted work dir on Linux), memory/CPU/pid limits, optional gVisor. Kernel
   PoCs additionally run inside a QEMU VM as an unprivileged user.
 - Nothing is reported automatically.
 

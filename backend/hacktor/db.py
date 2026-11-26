@@ -135,6 +135,12 @@ def execute(sql: str, args: tuple = ()) -> int:
         return cur.lastrowid
 
 
+def execute_count(sql: str, args: tuple = ()) -> int:
+    """Run a write and return how many rows it changed (for compare-and-set updates)."""
+    with conn() as c:
+        return c.execute(sql, args).rowcount
+
+
 def update(table: str, id_: int, **fields: Any) -> None:
     if not fields:
         return

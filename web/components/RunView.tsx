@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { CostByStage, Funnel } from "@/components/Charts";
+import ExportButtons from "@/components/ExportButtons";
 import { IconExternal, IconRefresh, IconTrash } from "@/components/icons";
 import { Stat } from "@/components/OverviewView";
 import { EngineTags, Empty, repoName, RunTag } from "@/components/ui";
@@ -45,6 +46,7 @@ export default function RunView() {
           </div>
         </div>
         <div className="row">
+          <ExportButtons runId={run.id} />
           <a className="btn" href={run.repo_url} target="_blank" rel="noreferrer"><IconExternal size={14} />GitHub</a>
           {live ? (
             <button className="btn danger" disabled={busy}

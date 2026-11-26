@@ -1,0 +1,237 @@
+"""Retry, cancel, scheduler, patch overlays, export, storage, settings, notifications.
+No Docker and no API spend. Run via backend/tests/run_all.py (temp data dir)."""
+import csv
+import io
+import json
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fastapi.testclient import TestClient  # noqa: E402
+
+from hacktor import api, auth, db, engines, notify, pipeline, procs, scheduler, settings  # noqa: E402
+from hacktor.config import WORK_DIR, RunConfig  # noqa: E402
+
+FAILED = []
+
+
+def ok(c, m):
+    print(("PASS " if c else "FAIL ") + m)
+    if not c:
+        FAILED.append(m)
+
+
+db.init()
+auth.init()
+pipeline.RETRY_BASE_S = 0
+
+
+def new_run(status="running", cfg=None):
+    return db.execute("INSERT INTO runs(repo_url,status,config,created_at) VALUES (?,?,?,?)",
+                      ("https://github.com/x/y", status, (cfg or RunConfig()).model_dump_json(), time.time()))
+
+
+def ctx_for(rid, **cfg):
+    c = RunConfig(**cfg)
+    return pipeline.Ctx(run_id=rid, cfg=c, routing=c.resolved_routing(), repo=Path("/nonexistent"),
+                        work=WORK_DIR / str(rid), repo_url="https://github.com/x/y")
+
+
+# ---------------------------------------------------------------- path normalisation
+ok(pipeline._rel("./.github/a.c") == ".github/a.c" and pipeline._rel("././src/x.c") == "src/x.c"
+   and pipeline._rel("/abs/x.c") == "abs/x.c", "agent paths normalised without eating leading dots")
+
+# ---------------------------------------------------------------- engine error classes
+ok(isinstance(engines._classify("HTTP 429 Too Many Requests", "m"), engines.EngineRateLimited), "429 is a transient rate limit")
+ok(isinstance(engines._classify("not authenticated with one of your authorized hardware keys", "m"), engines.EngineBlocked),
+   "hardware-key refusal benches the engine")
+ok(type(engines._classify("connection reset", "m")) is engines.EngineError, "other errors are plain (retryable)")
+
+# ---------------------------------------------------------------- retry
+real_ask = engines.ask
+seq = []
+
+
+def flaky(spec, **kw):
+    seq.append(spec.engine)
+    if len(seq) < 3:
+        raise engines.EngineRateLimited("overloaded") if len(seq) == 1 else engines.EngineError("connection reset")
+    return engines.AgentResult(data={"ok": 1}, engine=spec.engine, cost_usd=0, seconds=0)
+
+
+engines.ask = flaky
+rid = new_run()
+pipeline._cancel[rid] = threading.Event()
+r = ctx_for(rid, agent_retries=2).ask("scout", RunConfig().resolved_routing().scout, "p", {}, "t")
+ok(r.data == {"ok": 1} and len(seq) == 3, f"transient errors retried until success ({len(seq)} calls)")
+ok(any("retry 1/2" in e["message"] for e in db.rows("SELECT message FROM events WHERE run_id=?", (rid,))), "retries are logged")
+
+seq.clear()
+
+
+def timeout(spec, **kw):
+    seq.append(1)
+    raise engines.EngineTimeout("timed out")
+
+
+engines.ask = timeout
+try:
+    ctx_for(rid, agent_retries=3)._ask("scout", RunConfig().resolved_routing().scout, "p", {}, "t")
+    ok(False, "timeout raised")
+except engines.EngineTimeout:
+    ok(len(seq) == 1, "timeouts are not retried")
+
+# cancel during a retry wait stops at once
+seq.clear()
+pipeline.RETRY_BASE_S = 60
+
+
+def always_fail(spec, **kw):
+    seq.append(1)
+    raise engines.EngineError("boom")
+
+
+engines.ask = always_fail
+threading.Timer(0.3, lambda: pipeline._cancel[rid].set()).start()
+t0 = time.time()
+try:
+    ctx_for(rid, agent_retries=3)._ask("scout", RunConfig().resolved_routing().scout, "p", {}, "t")
+except pipeline.Cancelled:
+    pass
+ok(time.time() - t0 < 5, f"cancel interrupts the retry backoff ({time.time() - t0:.1f}s)")
+engines.ask = real_ask
+pipeline.RETRY_BASE_S = 0
+pipeline._cancel.pop(rid, None)
+
+# ---------------------------------------------------------------- cancel kills child processes
+rid2 = new_run()
+pipeline._cancel[rid2] = threading.Event()
+res = {}
+
+
+def long_child():
+    t = time.time()
+    res["p"] = procs.run(["bash", "-c", "sleep 30 & sleep 30; wait"], rid2, timeout=60)
+    res["t"] = time.time() - t
+
+
+th = threading.Thread(target=long_child)
+th.start()
+time.sleep(0.5)
+pipeline.cancel(rid2)
+th.join(10)
+ok(not th.is_alive() and res.get("t", 99) < 5, f"cancel kills the agent's process group ({res.get('t', 'still running')})")
+p2 = procs.run(["sleep", "5"], rid2, timeout=20)
+ok(p2.returncode != 0, "a process started after cancel is killed immediately")
+procs.forget(rid2)
+pipeline._cancel.pop(rid2, None)
+
+# ---------------------------------------------------------------- scheduler compare-and-set
+rid3 = new_run("queued")
+db.update("runs", rid3, status="cancelled")
+ok(not scheduler.claim(rid3), "scheduler won't start an audit cancelled after it was picked")
+rid4 = new_run("queued")
+ok(scheduler.claim(rid4) and not scheduler.claim(rid4), "a queued audit is claimed exactly once")
+
+# ---------------------------------------------------------------- patch overlays for new files
+repo = WORK_DIR / "ovl-repo"
+(repo / "src" / "net").mkdir(parents=True, exist_ok=True)
+(repo / "src" / "a.c").write_text("a")
+(repo / "src" / "net" / "b.c").write_text("b")
+tree = WORK_DIR / "ovl-tree"
+ov, whole = pipeline._patch_tree(repo, tree, ["src/a.c", "src/net/b.c", "src/net/new/helper.h"])
+ok(not whole and set(ov) == {"src/a.c", "src/net"} and (tree / "src/net/b.c").exists(),
+   f"new file overlays its nearest existing dir, other files one by one ({sorted(ov)})")
+ov2, whole2 = pipeline._patch_tree(repo, WORK_DIR / "ovl-tree2", ["newtop/x.c"])
+ok(whole2 and (WORK_DIR / "ovl-tree2/src/a.c").exists(), "new top-level dir: small repo copied whole")
+
+# ---------------------------------------------------------------- cleanup after a run
+from hacktor.config import REPOS_DIR  # noqa: E402
+rid5 = new_run()
+(REPOS_DIR / f"{rid5}-x-y").mkdir(parents=True)
+(WORK_DIR / str(rid5) / "agents" / "scout").mkdir(parents=True)
+(WORK_DIR / str(rid5) / "poc" / "f1").mkdir(parents=True)
+pipeline._cleanup(rid5, RunConfig())
+ok(not (REPOS_DIR / f"{rid5}-x-y").exists() and not (WORK_DIR / str(rid5) / "agents").exists()
+   and (WORK_DIR / str(rid5) / "poc" / "f1").exists(), "finished audit: clone + agent workspaces removed, PoCs kept")
+
+# ---------------------------------------------------------------- settings validation
+try:
+    RunConfig(concurrency=0)
+    ok(False, "concurrency=0 rejected")
+except Exception:
+    ok(True, "concurrency=0 rejected")
+db.execute("CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+db.execute("INSERT OR REPLACE INTO settings(k,v) VALUES ('app', ?)",
+           (json.dumps({"max_parallel_runs": 3, "defaults": {"max_targets": 77, "concurrency": 0}}),))
+st = settings.load()
+ok(st.max_parallel_runs == 3 and st.defaults.max_targets == 77 and st.defaults.concurrency == 4,
+   "an invalid stored value falls back alone; the other settings survive")
+
+# ---------------------------------------------------------------- notifications
+got = []
+
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        got.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+s = settings.load()
+s.notify.webhook_url = f"http://127.0.0.1:{srv.server_port}/hook"
+settings.save(s)
+
+# ---------------------------------------------------------------- API: export, storage, notify test
+H_ = {"x-requested-with": "hacktor"}
+auth.set_password("rayhan", "test-only-Passw0rd-1", create=True)
+rid6 = new_run("done")
+db.update("runs", rid6, commit_sha="abc123")
+for title, st_, sev in (("=HYPERLINK(evil)", "reproduced", "high"), ("noise", "screened_out", None)):
+    db.execute("INSERT INTO findings(run_id,title,file,line,function,bug_class,status,severity,description,created_at) "
+               "VALUES (?,?,?,?,?,?,?,?,?,?)", (rid6, title, "src/a.c", 7, "f", "heap-buffer-overflow", st_, sev, "d", time.time()))
+with TestClient(api.app) as c:
+    c.post("/api/auth/login", json={"username": "rayhan", "password": "test-only-Passw0rd-1"}, headers=H_)
+    r = c.get(f"/api/findings/export?format=csv&run_id={rid6}")
+    rows = list(csv.DictReader(io.StringIO(r.text)))
+    ok(r.status_code == 200 and len(rows) == 1 and rows[0]["title"].startswith("'="),
+       "CSV export: screened-out left out, formulas neutralised")
+    r = c.get(f"/api/findings/export?format=sarif&run_id={rid6}&include_all=true")
+    doc = r.json()
+    res_ = doc["runs"][0]["results"]
+    ok(doc["version"] == "2.1.0" and len(res_) == 2 and res_[0]["level"] == "error"
+       and res_[0]["locations"][0]["physicalLocation"]["region"]["startLine"] == 7
+       and doc["runs"][0]["versionControlProvenance"][0]["revisionId"] == "abc123", "SARIF 2.1.0 export")
+    ok(c.get("/api/findings/export?format=json").status_code == 200, "JSON export")
+    ok(c.get("/api/storage").status_code == 200, "storage usage endpoint")
+    ok(c.post("/api/storage/prune", json={"clones": True}, headers=H_).status_code == 200, "prune clones endpoint")
+    ok(c.patch("/api/findings/999999", json={"review_status": "confirmed"}, headers=H_).status_code == 404,
+       "reviewing a missing finding is a 404")
+    ok(c.post("/api/notify/test", headers=H_).status_code == 200 and got and "test notification" in got[-1]["text"],
+       "webhook test notification delivered")
+    # per-username throttle no longer locks the owner out after a handful of strangers' guesses
+    c.post("/api/auth/logout", headers=H_)
+    for i in range(10):
+        auth.record_failure("user:rayhan", f"ip:10.0.0.{i}")
+    r = c.post("/api/auth/login", json={"username": "rayhan", "password": "test-only-Passw0rd-1"}, headers=H_)
+    ok(r.status_code == 200, f"10 failures from other addresses don't lock the owner out ({r.status_code})")
+
+got.clear()
+notify.reproduced(db.row("SELECT id FROM findings WHERE run_id=? AND status='reproduced'", (rid6,))["id"])
+for _ in range(50):
+    if got:
+        break
+    time.sleep(0.1)
+ok(got and got[0]["event"] == "reproduced" and "HYPERLINK" in got[0]["text"], "reproduced-finding notification")
+srv.shutdown()
+
+sys.exit(1 if FAILED else 0)

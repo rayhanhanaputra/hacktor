@@ -1,13 +1,15 @@
 """Run PoCs in Docker. This is the only place repo-derived code executes.
 
 Container: no network, read-only repo mount, capped memory/CPU/pids, all
-capabilities dropped, non-root. The verdict is decided here, deterministically,
+capabilities dropped, non-root (the uid/gid of the service user, so the PoC can
+write its build output into the bind-mounted /poc on Linux hosts too). The verdict is decided here, deterministically,
 not by the agent: a run counts as reproduced only if a sanitizer report appears
 AND its stack contains a frame the agent pre-committed to (the reported
 function or file), so a PoC that crashes somewhere else does not count.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -15,6 +17,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import procs
 from .config import RunConfig
 
 SAN_RE = re.compile(
@@ -45,12 +48,20 @@ def docker_ok() -> tuple[bool, str]:
     return True, r.stdout.strip()
 
 
+def container_user() -> str:
+    """uid:gid for PoC containers. The host user that owns the work dir, so bind-mounted
+    /poc is writable on Linux (Docker Desktop on macOS ignores ownership anyway).
+    Never root: if the service itself runs as root, fall back to 1000:1000."""
+    uid, gid = os.getuid(), os.getgid()
+    return "1000:1000" if uid == 0 else f"{uid}:{gid}"
+
+
 def image_ok(image: str) -> bool:
     return subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode == 0
 
 
 def run(cfg: RunConfig, repo: Path, poc_dir: Path, build_cmd: str, run_cmd: str,
-        overlays: dict[str, Path] | None = None) -> SandboxResult:
+        overlays: dict[str, Path] | None = None, run_id: int | None = None) -> SandboxResult:
     """overlays maps repo-relative path -> host file to mount over /src/<path>
     (used to test patched sources without copying the whole repo)."""
     script = (
@@ -65,7 +76,7 @@ def run(cfg: RunConfig, repo: Path, poc_dir: Path, build_cmd: str, run_cmd: str,
         "docker", "run", "--rm", "--name", name, "--network", "none",
         "--memory", cfg.sandbox_memory, "--cpus", cfg.sandbox_cpus, "--pids-limit", "512",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--user", "1000:1000", "--tmpfs", "/tmp:rw,exec,size=1g",
+        "--user", container_user(), "--tmpfs", "/tmp:rw,exec,size=1g", *procs.docker_label(run_id),
         "-v", f"{repo}:/src:ro", "-v", f"{poc_dir}:/poc:rw",
     ]
     if cfg.sandbox_runtime:
@@ -74,7 +85,7 @@ def run(cfg: RunConfig, repo: Path, poc_dir: Path, build_cmd: str, run_cmd: str,
         cmd += ["-v", f"{host}:/src/{rel}:ro"]
     cmd += [cfg.sandbox_image, "bash", "-c", script]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=cfg.sandbox_run_timeout_s)
+        p = procs.run(cmd, run_id, timeout=cfg.sandbox_run_timeout_s)
         out, code, to = p.stdout + p.stderr, p.returncode, False
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")

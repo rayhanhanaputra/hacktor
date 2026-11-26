@@ -111,13 +111,22 @@ export type RunConfig = {
   preset: string; routing: Routing | null; include_paths: string[]; exclude_globs: string[]; extensions: string[];
   max_targets: number; max_validate: number; max_patch: number; scout_batch_size: number; max_scout_files: number;
   concurrency: number; validate_attempts: number; validate_timeout_s: number; sandbox_run_timeout_s: number;
-  agent_timeout_s: number; per_call_budget_usd: number; run_budget_usd: number;
+  agent_timeout_s: number; agent_retries: number; per_call_budget_usd: number; run_budget_usd: number; keep_clone: boolean;
   sandbox_image: string; sandbox_memory: string; sandbox_cpus: string; ref: string | null; sandbox_runtime: string;
   validate_mode: "auto" | "harness" | "kernel-vm"; validate_privileges: string[];
   kernel_image: string; kernel_build_timeout_s: number; kernel_vm_timeout_s: number;
   codex: { cyber_access_program: string | null; price_input_per_mtok: number; price_cached_input_per_mtok: number; price_output_per_mtok: number };
 };
-export type AppSettings = { max_parallel_runs: number; defaults: RunConfig };
+export type NotifySettings = {
+  webhook_url: string; telegram_bot_token: string; telegram_chat_id: string; on_run_finished: boolean; on_reproduced: boolean;
+};
+export type AppSettings = { max_parallel_runs: number; defaults: RunConfig; notify: NotifySettings };
+export type Storage = {
+  db_bytes: number; work_bytes: number; repos_bytes: number; clones: number; removable_clones: number;
+  kernel_volumes: string[]; docker: boolean;
+};
+export const bytes = (n: number) =>
+  n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(0)} MB` : `${Math.round(n / 1e3)} kB`;
 
 export type RunDetail = Run & {
   queue_position: number | null;

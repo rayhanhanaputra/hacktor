@@ -13,6 +13,7 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
+from . import procs
 from .config import REPOS_DIR, RunConfig
 
 GITHUB_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$")
@@ -37,10 +38,19 @@ def parse_github_url(url: str) -> tuple[str, str]:
 
 def clone(url: str, run_id: int, cfg: RunConfig) -> tuple[Path, str]:
     owner, name = parse_github_url(url)
-    return clone_to(url, REPOS_DIR / f"{run_id}-{owner}-{name}", cfg)
+    return clone_to(url, REPOS_DIR / f"{run_id}-{owner}-{name}", cfg, run_id)
 
 
-def clone_to(url: str, dest: Path, cfg: RunConfig) -> tuple[Path, str]:
+def _git(cmd: list[str], run_id: int | None, env: dict, timeout: int) -> None:
+    try:
+        p = procs.run(cmd, run_id, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"git timed out after {timeout}s: {' '.join(cmd[:3])}") from None
+    if p.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd[:3])} failed: {p.stderr.strip()[-800:]}")
+
+
+def clone_to(url: str, dest: Path, cfg: RunConfig, run_id: int | None = None) -> tuple[Path, str]:
     owner, name = parse_github_url(url)
     if dest.exists():
         import shutil
@@ -54,14 +64,11 @@ def clone_to(url: str, dest: Path, cfg: RunConfig) -> tuple[Path, str]:
         cmd += ["--branch", cfg.ref]
     cmd += [f"https://github.com/{owner}/{name}.git", str(dest)]
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
-    subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=3600, env=env)
+    _git(cmd, run_id, env, 3600)
     if cfg.include_paths:
-        subprocess.run(
-            ["git", "-C", str(dest), "sparse-checkout", "set", "--no-cone", *[
+        _git(["git", "-C", str(dest), "sparse-checkout", "set", "--no-cone", *[
                 p.strip("/") + "/" if not Path(p).suffix else p.strip("/") for p in cfg.include_paths
-            ]],
-            check=True, capture_output=True, text=True, timeout=3600, env=env,
-        )
+              ]], run_id, env, 3600)
     sha = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
                          check=True, capture_output=True, text=True).stdout.strip()
     return dest, sha
@@ -120,3 +127,25 @@ def prerank(repo: Path, files: list[Path], limit: int) -> list[tuple[str, int, i
         scored.append((str(p.relative_to(repo)), score, loc))
     scored.sort(key=lambda t: -t[1])
     return scored[:limit]
+
+
+def file_changed_since(repo: Path, old_sha: str, rel: str) -> bool | None:
+    """Did `rel` change between `old_sha` and HEAD of this (shallow) clone? Fetches just
+    that one commit, so it works after the original audit's clone was cleaned up.
+    None if it can't tell (e.g. the commit is gone after a force-push)."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        if subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{old_sha}^{{commit}}"],
+                          capture_output=True, env=env).returncode != 0:
+            for extra in (["--filter=blob:none"], []):  # partial fetch only works in a partial (sparse) clone
+                f = subprocess.run(["git", "-C", str(repo), "fetch", "--depth", "1", *extra, "origin", old_sha],
+                                   capture_output=True, text=True, timeout=900, env=env)
+                if f.returncode == 0:
+                    break
+            else:
+                return None
+        d = subprocess.run(["git", "-C", str(repo), "diff", "--quiet", old_sha, "HEAD", "--", rel],
+                           capture_output=True, timeout=600, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: False, 1: True}.get(d.returncode)

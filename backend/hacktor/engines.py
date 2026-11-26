@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import db
+from . import db, procs
 from .config import PROMPTS_DIR, CodexSettings, EngineSpec
 
 GUARD = (
@@ -58,8 +58,28 @@ class EngineBlocked(EngineError):
     your authorized hardware keys'. Retrying the same engine won't help."""
 
 
+class EngineTimeout(EngineError):
+    """The call hit agent_timeout_s. Not retried: a retry would likely burn the same time again."""
+
+
+class EngineRateLimited(EngineError):
+    """Transient provider throttling (429 / overloaded). Retried with a longer backoff."""
+
+
+# Account/policy refusals that last for hours: the engine is benched for the rest of the run.
 BLOCK_MARKERS = ("hardware key", "Daybreak isn't available", "Daybreak isn\u2019t available",
-                 "not authorized", "usage limit", "rate limit reached for", "please log in", "not logged in")
+                 "not authorized", "usage limit", "please log in", "not logged in")
+# Short-lived throttling: retry later, do not bench the engine.
+RATE_MARKERS = ("rate limit", "rate_limit", "429", "overloaded", "529", "too many requests")
+
+
+def _classify(blob: str, msg: str) -> EngineError:
+    low = blob.lower()
+    if any(m.lower() in low for m in BLOCK_MARKERS):
+        return EngineBlocked(msg)
+    if any(m in low for m in RATE_MARKERS):
+        return EngineRateLimited(msg)
+    return EngineError(msg)
 
 
 @dataclass
@@ -137,7 +157,8 @@ def _claude(spec, run_id, stage, text, schema, repo_dir, workspace, budget_usd, 
         out = json.loads(proc.stdout)
     except json.JSONDecodeError:
         db.add_cost(run_id, stage, "claude", 0.0, secs)
-        raise EngineError(f"claude exited {proc.returncode}: {(proc.stdout or proc.stderr)[-800:]}")
+        blob = (proc.stdout or "") + (proc.stderr or "")
+        raise _classify(blob, f"claude exited {proc.returncode}: {blob[-800:]}")
     usage = out.get("usage") or {}
     cost = float(out.get("total_cost_usd") or 0.0)
     db.add_cost(
@@ -148,6 +169,8 @@ def _claude(spec, run_id, stage, text, schema, repo_dir, workspace, budget_usd, 
     )
     data = out.get("structured_output")
     if data is None:
+        if out.get("is_error"):
+            raise _classify(str(out.get("result")), f"claude error ({out.get('subtype')}): {str(out.get('result'))[-600:]}")
         data = _parse_json(out.get("result"), f"claude subtype={out.get('subtype')}")
     return AgentResult(data=data, engine="claude", cost_usd=cost, seconds=secs)
 
@@ -202,10 +225,11 @@ def _codex(spec, run_id, stage, text, schema, repo_dir, workspace, cs: CodexSett
         raw = last_file.read_text() if last_file.exists() else ""
     if not raw.strip():
         blob = " ".join(errors) + proc.stderr
-        if any(m.lower() in blob.lower() for m in BLOCK_MARKERS):
+        err = _classify(blob, "")
+        if isinstance(err, EngineBlocked):
             first = next((e for e in errors if any(m.lower() in e.lower() for m in BLOCK_MARKERS)), blob)
             raise EngineBlocked(f"codex blocked: {first[:400]}")
-        raise EngineError(
+        raise type(err)(
             f"codex exited {proc.returncode} with no final message. "
             f"{' | '.join(errors) or proc.stderr[-800:]}"
         )
@@ -216,13 +240,10 @@ def _codex(spec, run_id, stage, text, schema, repo_dir, workspace, cs: CodexSett
 def _run(cmd, stdin_text, cwd, env, timeout_s, run_id, stage, engine):
     t0 = time.time()
     try:
-        proc = subprocess.run(
-            cmd, input=stdin_text, capture_output=True, text=True,
-            cwd=cwd, timeout=timeout_s, env=env,
-        )
+        proc = procs.run(cmd, run_id, input=stdin_text, cwd=cwd, timeout=timeout_s, env=env)
     except subprocess.TimeoutExpired as e:
         db.add_cost(run_id, stage, engine, 0.0, time.time() - t0)
-        raise EngineError(f"{engine} timed out after {timeout_s}s") from e
+        raise EngineTimeout(f"{engine} timed out after {timeout_s}s") from e
     return proc, time.time() - t0
 
 

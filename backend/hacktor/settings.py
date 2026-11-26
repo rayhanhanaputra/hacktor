@@ -14,9 +14,22 @@ from . import db
 from .config import RunConfig
 
 
+class NotifySettings(BaseModel):
+    webhook_url: str = Field("", pattern=r"^(https?://\S{1,500})?$",
+                             description="POSTs JSON {text, content, event, data}; works with Slack and Discord webhooks.")
+    telegram_bot_token: str = Field("", pattern=r"^([0-9]{5,15}:[A-Za-z0-9_-]{20,80})?$")
+    telegram_chat_id: str = Field("", pattern=r"^(-?[0-9]{1,20}|@[A-Za-z0-9_]{4,64})?$")
+    on_run_finished: bool = True
+    on_reproduced: bool = True
+
+    def enabled(self) -> bool:
+        return bool(self.webhook_url or (self.telegram_bot_token and self.telegram_chat_id))
+
+
 class AppSettings(BaseModel):
     max_parallel_runs: int = Field(1, ge=1, le=8, description="Audits that may run at the same time; the rest queue.")
     defaults: RunConfig = Field(default_factory=RunConfig)
+    notify: NotifySettings = Field(default_factory=NotifySettings)
 
 
 def _ensure_table() -> None:
@@ -31,7 +44,31 @@ def load() -> AppSettings:
     try:
         return AppSettings.model_validate_json(r["v"])
     except Exception:
-        return AppSettings()  # schema drift: fall back to defaults rather than break the UI
+        pass
+    # schema drift (e.g. a stored value now outside a stricter limit): keep every field that
+    # still validates instead of silently resetting all settings to defaults
+    try:
+        stored = json.loads(r["v"])
+    except json.JSONDecodeError:
+        return AppSettings()
+    out = AppSettings()
+    for k in ("max_parallel_runs", "notify"):
+        try:
+            out = out.model_copy(update={k: getattr(AppSettings.model_validate({k: stored[k]}), k)})
+        except Exception:
+            pass
+    good = {}
+    for k, v in (stored.get("defaults") or {}).items():
+        try:
+            RunConfig.model_validate({k: v})
+            good[k] = v
+        except Exception:
+            pass
+    try:
+        out.defaults = RunConfig.model_validate(good)
+    except Exception:
+        pass
+    return out
 
 
 def save(s: AppSettings) -> AppSettings:

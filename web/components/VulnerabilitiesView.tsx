@@ -1,5 +1,6 @@
 "use client";
 
+import ExportButtons from "@/components/ExportButtons";
 import { Stat } from "@/components/OverviewView";
 import VulnTable from "@/components/VulnTable";
 import { type FindingRow, usePoll } from "@/lib/api";
@@ -15,6 +16,7 @@ export default function VulnerabilitiesView() {
           <h1>Vulnerabilities</h1>
           <div className="lede">Every finding that survived cross-engine screening, across all audited repositories.</div>
         </div>
+        <ExportButtons />
       </div>
       <div className="stats">
         <Stat k="Total" v={data ? rows.length : undefined} s="screened in" />

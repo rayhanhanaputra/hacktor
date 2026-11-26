@@ -58,7 +58,7 @@ def fake_ask(spec, *, stage, prompt_text, run_id, **kw):
 runs = []
 
 
-def fake_run(cfg, repo, poc_dir, build_cmd, run_cmd, overlays=None):
+def fake_run(cfg, repo, poc_dir, build_cmd, run_cmd, overlays=None, run_id=None):
     runs.append(("patched" if overlays else "orig", build_cmd))
     if overlays:  # patched source -> clean
         return SandboxResult(ok=True, exit_code=0, output="ok", sanitizer=None, frames=[])
@@ -73,12 +73,12 @@ def fake_run(cfg, repo, poc_dir, build_cmd, run_cmd, overlays=None):
 builds = []
 
 
-def fake_build(cfg, repo_url, commit, extra, log, patch=None, work=None):
+def fake_build(cfg, repo_url, commit, extra, log, patch=None, work=None, run_id=None):
     builds.append((tuple(extra), bool(patch)))
     return "vol-patched" if patch else "vol"
 
 
-def fake_kpoc(cfg, vol, poc_dir, build_cmd):
+def fake_kpoc(cfg, vol, poc_dir, build_cmd, run_id=None):
     if vol == "vol-patched":
         return SandboxResult(ok=True, exit_code=0, output="[[HACKTOR_POC_EXIT]] status=0", sanitizer=None, frames=[])
     if build_cmd.startswith("cc "):

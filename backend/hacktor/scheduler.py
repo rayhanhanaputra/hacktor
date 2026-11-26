@@ -11,6 +11,10 @@ _started = False
 _lock = threading.Lock()
 
 
+def claim(run_id: int) -> bool:
+    return db.execute_count("UPDATE runs SET status='running' WHERE id=? AND status='queued'", (run_id,)) == 1
+
+
 def _loop() -> None:
     while True:
         try:
@@ -18,8 +22,8 @@ def _loop() -> None:
             running = db.row("SELECT COUNT(*) n FROM runs WHERE status='running'")["n"]
             if running < limit:
                 nxt = db.row("SELECT id FROM runs WHERE status='queued' ORDER BY id LIMIT 1")
-                if nxt:
-                    db.update("runs", nxt["id"], status="running")
+                # compare-and-set: if the audit was cancelled since the SELECT, don't start it
+                if nxt and claim(nxt["id"]):
                     pipeline.start(nxt["id"])
                     continue
         except Exception as e:  # never let the scheduler die

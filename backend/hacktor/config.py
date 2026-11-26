@@ -21,10 +21,14 @@ EngineName = Literal["claude", "codex"]
 warnings.filterwarnings("ignore", message='Field name "validate"')
 
 
+# Model / effort names end up as CLI arguments: keep them to plain identifiers.
+CLI_TOKEN = r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}$"
+
+
 class EngineSpec(BaseModel):
     engine: EngineName
-    model: str | None = None   # None -> the engine's own default (codex: ~/.codex/config.toml)
-    effort: str | None = None  # claude: --effort; codex: model_reasoning_effort
+    model: str | None = Field(None, pattern=CLI_TOKEN)   # None -> the engine's own default (codex: ~/.codex/config.toml)
+    effort: str | None = Field(None, pattern=CLI_TOKEN)  # claude: --effort; codex: model_reasoning_effort
 
 
 class Routing(BaseModel):
@@ -98,9 +102,15 @@ class CodexSettings(BaseModel):
     cyber_access_program: Literal["standard", "daybreak_blue", "daybreak_red"] | None = "standard"
     # codex reports tokens, not dollars. USD per 1M tokens, used for an *estimate* on the dashboard.
     # Set these to your actual plan prices; leave 0 to show tokens only.
-    price_input_per_mtok: float = 0.0
-    price_cached_input_per_mtok: float = 0.0
-    price_output_per_mtok: float = 0.0
+    price_input_per_mtok: float = Field(0.0, ge=0)
+    price_cached_input_per_mtok: float = Field(0.0, ge=0)
+    price_output_per_mtok: float = Field(0.0, ge=0)
+
+    def priced(self) -> bool:
+        return any((self.price_input_per_mtok, self.price_cached_input_per_mtok, self.price_output_per_mtok))
+
+
+DOCKER_IMAGE = r"^[a-z0-9][a-z0-9._/:@-]{0,199}$"
 
 
 class RunConfig(BaseModel):
@@ -128,26 +138,32 @@ class RunConfig(BaseModel):
     )
 
     # --- funnel sizes (the cost knobs) ---------------------------------------
-    scout_batch_size: int = 60          # files per scout call
-    max_scout_files: int = 3000         # heuristic pre-filter cap before scout
-    max_targets: int = 25               # targets handed to analysts
-    max_validate: int = 15              # candidates that get sandbox validation
-    max_patch: int = 10
+    scout_batch_size: int = Field(60, ge=1, le=500)       # files per scout call
+    max_scout_files: int = Field(3000, ge=1, le=100000)   # heuristic pre-filter cap before scout
+    max_targets: int = Field(25, ge=1, le=1000)           # targets handed to analysts
+    max_validate: int = Field(15, ge=0, le=1000)          # candidates that get sandbox validation
+    max_patch: int = Field(10, ge=0, le=1000)
 
     # --- agent loop limits (the "give-up conditions") ------------------------
-    concurrency: int = 4
-    validate_attempts: int = 4          # PoC write -> run -> feedback iterations
-    validate_timeout_s: int = 900       # wall clock per candidate, all attempts
-    sandbox_run_timeout_s: int = 120    # per docker run (build + execute)
-    agent_timeout_s: int = 1800         # per single agent call
-    per_call_budget_usd: float = 3.0    # claude --max-budget-usd
-    run_budget_usd: float = 150.0       # stop scheduling new work beyond this (known + estimated USD)
+    concurrency: int = Field(4, ge=1, le=32)
+    validate_attempts: int = Field(4, ge=1, le=20)        # PoC write -> run -> feedback iterations
+    validate_timeout_s: int = Field(900, ge=30)           # wall clock per candidate, all attempts
+    sandbox_run_timeout_s: int = Field(120, ge=10)        # per docker run (build + execute)
+    agent_timeout_s: int = Field(1800, ge=60)             # per single agent call
+    agent_retries: int = Field(2, ge=0, le=5)             # retries after a transient engine error (backoff 30s, 90s, ...)
+    per_call_budget_usd: float = Field(3.0, gt=0)         # claude --max-budget-usd
+    run_budget_usd: float = Field(150.0, gt=0)            # stop scheduling new work beyond this (known + estimated USD)
 
     # --- sandbox -------------------------------------------------------------
-    sandbox_image: str = "hacktor-sandbox:latest"
-    sandbox_memory: str = "4g"
-    sandbox_cpus: str = "2"
-    sandbox_runtime: str = Field("", description="Docker --runtime, e.g. 'runsc' for gVisor (defense in depth). Empty = default runc.")
+    sandbox_image: str = Field("hacktor-sandbox:latest", pattern=DOCKER_IMAGE)
+    sandbox_memory: str = Field("4g", pattern=r"^\d+(\.\d+)?[bkmgBKMG]?$")
+    sandbox_cpus: str = Field("2", pattern=r"^\d+(\.\d+)?$")
+    sandbox_runtime: str = Field("", pattern=r"^[A-Za-z0-9._-]{0,40}$",
+                                 description="Docker --runtime, e.g. 'runsc' for gVisor (defense in depth). Empty = default runc.")
+
+    # --- storage -------------------------------------------------------------
+    keep_clone: bool = Field(False, description="Keep the cloned repository after the audit finishes (it is deleted by "
+                                                "default; revalidation clones the latest commit anyway).")
 
     # --- validation policy (from the OpenAI pipeline) ------------------------
     validate_mode: Literal["auto", "harness", "kernel-vm"] = Field(
@@ -155,9 +171,16 @@ class RunConfig(BaseModel):
     validate_privileges: list[str] = Field(
         default_factory=lambda: ["remote-unauthenticated", "remote-authenticated", "local-unprivileged"],
         description="Only findings reachable from these attacker positions are auto-validated; the rest need manual validation.")
-    kernel_image: str = "hacktor-kernel:latest"
-    kernel_build_timeout_s: int = 5400
-    kernel_vm_timeout_s: int = 240
+    kernel_image: str = Field("hacktor-kernel:latest", pattern=DOCKER_IMAGE)
+    kernel_build_timeout_s: int = Field(5400, ge=300)
+    kernel_vm_timeout_s: int = Field(240, ge=30)
+
+    def uses_codex(self) -> bool:
+        r = self.resolved_routing()
+        specs = [r.scout, *r.analyst, r.validate, r.patch] + [x for x in (r.screen, r.patch_review, r.triage)
+                                                               if isinstance(x, EngineSpec)]
+        cross = any(x == "cross" for x in (r.screen, r.patch_review, r.triage))
+        return any(s.engine == "codex" for s in specs) or cross  # "cross" judges with the other engine
 
     def resolved_routing(self) -> Routing:
         if self.routing:

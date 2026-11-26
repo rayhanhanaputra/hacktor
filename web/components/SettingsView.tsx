@@ -4,9 +4,9 @@ import { useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { RoutingPicker } from "@/components/NewRun";
 import Setup from "@/components/Setup";
-import { api, type AppSettings, type Health } from "@/lib/api";
+import { api, type AppSettings, bytes, type Health, type Storage } from "@/lib/api";
 
-const TABS = ["General", "Limits", "Codex", "Sandbox", "Account"] as const;
+const TABS = ["General", "Limits", "Codex", "Sandbox", "Notifications", "Storage", "Account"] as const;
 const PRIVS: [string, string][] = [
   ["remote-unauthenticated", "Unauthenticated remote attacker"],
   ["remote-authenticated", "Authenticated remote attacker"],
@@ -34,6 +34,8 @@ export default function SettingsView() {
   const d = s.defaults;
   const set = (patch: Partial<AppSettings["defaults"]>) => setS({ ...s, defaults: { ...d, ...patch } });
   const setCodex = (patch: Partial<AppSettings["defaults"]["codex"]>) => set({ codex: { ...d.codex, ...patch } });
+  const setNotify = (patch: Partial<AppSettings["notify"]>) => setS({ ...s, notify: { ...s.notify, ...patch } });
+  const codexUnpriced = !d.codex.price_input_per_mtok && !d.codex.price_cached_input_per_mtok && !d.codex.price_output_per_mtok;
   const dirty = JSON.stringify(s) !== saved;
 
   async function save() {
@@ -95,11 +97,12 @@ export default function SettingsView() {
                 {num("Max targets", d.max_targets, (n) => set({ max_targets: n }), "Files audited in depth by the analysts.", 1, 1)}
                 {num("Max PoCs", d.max_validate, (n) => set({ max_validate: n }), "Findings that get sandbox validation.")}
                 {num("Max patches", d.max_patch, (n) => set({ max_patch: n }), "Reproduced findings that get a candidate patch.")}
-                {num("Budget per audit (USD)", d.run_budget_usd, (n) => set({ run_budget_usd: n }), "No new agent work is scheduled past this.", 5, 1)}
+                {num("Budget per audit (USD)", d.run_budget_usd, (n) => set({ run_budget_usd: n }), codexUnpriced ? "Counts Claude only until Codex prices are set (Codex tab)." : "No new agent work is scheduled past this.", 5, 1)}
                 {num("Budget per agent call (USD)", d.per_call_budget_usd, (n) => set({ per_call_budget_usd: n }), "Passed to claude --max-budget-usd.", 0.5, 0.1)}
                 {num("PoC attempts", d.validate_attempts, (n) => set({ validate_attempts: n }), "Write → run → feedback iterations before giving up.", 1, 1)}
                 {num("PoC time limit (s)", d.validate_timeout_s, (n) => set({ validate_timeout_s: n }), "Wall clock per finding, all attempts.", 60, 60)}
                 {num("Agent call timeout (s)", d.agent_timeout_s, (n) => set({ agent_timeout_s: n }), "Kill a single agent session after this.", 60, 60)}
+                {num("Retries per agent call", d.agent_retries, (n) => set({ agent_retries: Math.max(0, Math.min(5, n)) }), "After a network error, 5xx or rate limit (backoff 30s, 90s, …). Timeouts aren't retried.", 1, 0)}
               </div>
               <div>
                 <h2 style={{ fontSize: 16, marginBottom: 4 }}>Auto-validate findings reachable by</h2>
@@ -120,6 +123,11 @@ export default function SettingsView() {
           {tab === "Codex" && (
             <>
               <h2 style={{ fontSize: 20, fontWeight: 500 }}>Codex</h2>
+              {codexUnpriced && (
+                <div className="callout warn">
+                  Codex prices are 0, so Codex spend is <b>not</b> counted toward the audit budget. Only Claude spend stops an audit. Fill in the price table below.
+                </div>
+              )}
               <div className="grid-form">
                 <div>
                   <label className="field">Cyber access program</label>
@@ -181,6 +189,50 @@ export default function SettingsView() {
             </>
           )}
 
+          {tab === "Notifications" && (
+            <>
+              <h2 style={{ fontSize: 20, fontWeight: 500 }}>Notifications</h2>
+              <p className="sub" style={{ margin: 0 }}>Audits take hours. Get a message when one finishes or a vulnerability reproduces.</p>
+              <div className="grid-form">
+                <div>
+                  <label className="field">Webhook URL</label>
+                  <input placeholder="https://hooks.slack.com/… or https://discord.com/api/webhooks/…" value={s.notify.webhook_url}
+                    onChange={(e) => setNotify({ webhook_url: e.target.value.trim() })} />
+                  <div className="hint">POSTs JSON <code>{"{text, content, event, data}"}</code>. Works with Slack and Discord webhooks.</div>
+                </div>
+                <div>
+                  <label className="field">Telegram bot token</label>
+                  <input type="password" autoComplete="off" placeholder="123456789:AA…" value={s.notify.telegram_bot_token}
+                    onChange={(e) => setNotify({ telegram_bot_token: e.target.value.trim() })} />
+                  <div className="hint">From @BotFather.</div>
+                </div>
+                <div>
+                  <label className="field">Telegram chat ID</label>
+                  <input placeholder="e.g. 123456789" value={s.notify.telegram_chat_id}
+                    onChange={(e) => setNotify({ telegram_chat_id: e.target.value.trim() })} />
+                  <div className="hint">Send your bot a message, then read <code>chat.id</code> from getUpdates.</div>
+                </div>
+              </div>
+              <div className="stack" style={{ gap: 12 }}>
+                <label className="switch"><input type="checkbox" checked={s.notify.on_run_finished} onChange={(e) => setNotify({ on_run_finished: e.target.checked })} /><span className="track" />When an audit finishes, fails or is cancelled</label>
+                <label className="switch"><input type="checkbox" checked={s.notify.on_reproduced} onChange={(e) => setNotify({ on_reproduced: e.target.checked })} /><span className="track" />When a vulnerability is reproduced in the sandbox</label>
+              </div>
+              <NotifyTest dirty={dirty} />
+            </>
+          )}
+
+          {tab === "Storage" && (
+            <>
+              <h2 style={{ fontSize: 20, fontWeight: 500 }}>Storage</h2>
+              <label className="switch">
+                <input type="checkbox" checked={d.keep_clone} onChange={(e) => set({ keep_clone: e.target.checked })} />
+                <span className="track" />Keep the cloned repository after an audit
+              </label>
+              <div className="hint" style={{ marginTop: -8 }}>Off by default: clones of big projects take GBs, and revalidation clones the latest commit anyway. PoCs, logs and findings are always kept.</div>
+              <StorageCard />
+            </>
+          )}
+
           {tab === "Account" && <AccountTab />}
 
           {tab !== "Account" && <div className="savebar">
@@ -225,5 +277,59 @@ function AccountTab() {
         {msg && <span className={`tag ${msg.ok ? "good" : "bad"}`} style={{ whiteSpace: "normal" }}>{msg.t}</span>}
       </div>
     </form>
+  );
+}
+
+function NotifyTest({ dirty }: { dirty: boolean }) {
+  const [msg, setMsg] = useState<{ ok: boolean; t: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="row">
+      <button className="btn" disabled={busy || dirty} title={dirty ? "Save the settings first" : undefined} onClick={async () => {
+        setBusy(true); setMsg(null);
+        try { await api("/notify/test", { method: "POST" }); setMsg({ ok: true, t: "Test message sent." }); }
+        catch (e) { setMsg({ ok: false, t: (e as Error).message }); }
+        setBusy(false);
+      }}>{busy ? "Sending…" : "Send test message"}</button>
+      {dirty && <span className="sub">Save first to test the new values.</span>}
+      {msg && <span className={`tag ${msg.ok ? "good" : "bad"}`} style={{ whiteSpace: "normal" }}>{msg.t}</span>}
+    </div>
+  );
+}
+
+function StorageCard() {
+  const [st, setSt] = useState<Storage | null>(null);
+  const [msg, setMsg] = useState<{ ok: boolean; t: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = () => api<Storage>("/storage").then(setSt).catch((e) => setMsg({ ok: false, t: e.message }));
+  useEffect(() => { load(); }, []);
+  async function prune(kernel: boolean) {
+    if (kernel && !confirm("Delete all cached kernel sources and KASAN builds? The next kernel validation rebuilds them (20-60 min).")) return;
+    setBusy(true); setMsg(null);
+    try {
+      const r = await api<{ removed_clones: number; kernel_volumes: { removed: string[]; in_use: string[] } }>(
+        "/storage/prune", { method: "POST", body: JSON.stringify({ clones: !kernel, kernel_volumes: kernel }) });
+      setMsg({ ok: true, t: kernel
+        ? `Removed ${r.kernel_volumes.removed.length} kernel cache volume(s)${r.kernel_volumes.in_use.length ? `, ${r.kernel_volumes.in_use.length} in use` : ""}.`
+        : `Removed ${r.removed_clones} clone(s) of finished audits.` });
+      await load();
+    } catch (e) { setMsg({ ok: false, t: (e as Error).message }); }
+    setBusy(false);
+  }
+  if (!st) return <div className="sub">{msg ? msg.t : "Measuring disk usage…"}</div>;
+  return (
+    <div className="stack" style={{ gap: 14 }}>
+      <div className="kv">
+        <div className="k">Database</div><div>{bytes(st.db_bytes)}</div>
+        <div className="k">Repository clones</div><div>{bytes(st.repos_bytes)} ({st.clones}, {st.removable_clones} from finished audits)</div>
+        <div className="k">PoCs and work files</div><div>{bytes(st.work_bytes)}</div>
+        <div className="k">Kernel caches</div><div>{st.docker ? `${st.kernel_volumes.length} Docker volume(s)` : "Docker unavailable"}</div>
+      </div>
+      <div className="row">
+        <button className="btn" disabled={busy || !st.removable_clones} onClick={() => prune(false)}>Delete clones of finished audits</button>
+        <button className="btn danger" disabled={busy || !st.docker || !st.kernel_volumes.length} onClick={() => prune(true)}>Delete kernel caches</button>
+        {msg && <span className={`tag ${msg.ok ? "good" : "bad"}`} style={{ whiteSpace: "normal" }}>{msg.t}</span>}
+      </div>
+    </div>
   );
 }
