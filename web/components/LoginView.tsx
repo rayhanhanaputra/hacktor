@@ -63,13 +63,6 @@ export default function LoginView() {
                 <li key={i}><span className="ic">{ic}</span><span>{t}</span></li>
               ))}
             </ul>
-            <div className="login-flow" aria-label="Pipeline stages">
-              {["scout", "analyst", "screen", "validate", "triage", "patch"].map((s, i, a) => (
-                <span key={s} style={{ display: "contents" }}>
-                  <span>{s}</span>{i < a.length - 1 && "→"}
-                </span>
-              ))}
-            </div>
           </aside>
 
           <form className="login-form" onSubmit={submit}>
@@ -103,7 +96,6 @@ export default function LoginView() {
                   style={{ justifyContent: "center", padding: 12, fontSize: 15, marginTop: 4 }}>
                   {busy ? "Logging in…" : "Log in"}
                 </button>
-                <p className="hint" style={{ margin: 0, textAlign: "center" }}>Forgot your password? Reset it on the server with <code>create-user.sh rayhan --passwd</code>.</p>
               </div>
             )}
           </form>
