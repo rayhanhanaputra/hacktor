@@ -93,7 +93,8 @@ class Ctx:
                 self.log(stage, f"{spec.engine} is BLOCKED for this run ({e}). "
                          f"{'Re-routing its stages to the other engine.' if fallback else ''} "
                          "Fix: re-authenticate that CLI (for Codex Daybreak: log in with your hardware key).", "warn")
-                db.update("runs", self.run_id, error=f"{spec.engine} blocked: {str(e)[:300]}")
+                msg = str(e)
+                db.update("runs", self.run_id, error=(msg if msg.startswith(spec.engine) else f"{spec.engine} blocked: {msg}")[:300])
             if not fallback:
                 raise
             return self._ask(stage, self._fallback(spec), prompt_text, schema, tag)
@@ -312,9 +313,16 @@ def stage_analyst(ctx: Ctx) -> None:
         p = engines.prompt("analyst", target=t["path"], attack_surface=t["attack_surface"] or "", reason=t["reason"] or "")
         results: list[tuple[EngineSpec, list[dict]]] = []
         analysis: dict[str, dict] = {}
-        with ThreadPoolExecutor(max_workers=len(specs)) as ex:
+        # an engine benched for this run (logged once when it happened) is skipped quietly
+        live = [s for s in specs if s.engine not in ctx.blocked]
+        for s in specs:
+            if s not in live:
+                analysis[spec_label(s)] = {"skipped": f"{s.engine} blocked for this run"}
+        if not live:
+            raise engines.EngineError("every analyst engine is blocked: " + "; ".join(ctx.blocked.values()))
+        with ThreadPoolExecutor(max_workers=len(live)) as ex:
             futs = {ex.submit(ctx.ask, "analyst", s, p, schemas.ANALYST, f"t{t['id']}-{s.engine}", False): s
-                    for s in specs}
+                    for s in live}
             for f in as_completed(futs):
                 s = futs[f]
                 try:
@@ -324,6 +332,8 @@ def stage_analyst(ctx: Ctx) -> None:
                                                "candidates": len(d.get("candidates", []))}
                 except (Cancelled, BudgetExceeded):
                     raise
+                except engines.EngineBlocked as e:  # Ctx.ask already logged the block once
+                    analysis[spec_label(s)] = {"skipped": str(e)[:300]}
                 except Exception as e:
                     analysis[spec_label(s)] = {"error": str(e)[:500]}
                     ctx.log("analyst", f"{t['path']} [{s.engine}] failed: {str(e)[:600]}", "error")

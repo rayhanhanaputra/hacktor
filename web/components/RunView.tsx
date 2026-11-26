@@ -153,7 +153,7 @@ function Targets({ run }: { run: RunDetail }) {
                     {t.analysis ? Object.entries(t.analysis).map(([eng, a]) => (
                       <span key={eng} className={`tag ${a.error ? "bad" : "outline"}`}>
                         <span className="dot" style={{ color: eng.startsWith("codex") ? "var(--series-codex)" : "var(--series-claude)" }} />
-                        {eng.split(":")[0]} · {a.error ? "failed" : `${a.candidates}`}
+                        {eng.split(":")[0]} · {a.error ? "failed" : a.skipped ? "skipped" : `${a.candidates}`}
                       </span>
                     )) : <span className="muted">pending</span>}
                   </div>
@@ -168,7 +168,7 @@ function Targets({ run }: { run: RunDetail }) {
                     {t.analysis && Object.entries(t.analysis).map(([eng, a]) => (
                       <div key={eng}>
                         <div className="section-title"><EngineTags s={eng} /></div>
-                        {a.error ? <pre>{a.error}</pre> : (
+                        {a.error ? <pre>{a.error}</pre> : a.skipped ? <p className="sub">Skipped: {a.skipped}</p> : (
                           <>
                             <p><b>Threat model.</b> {a.threat_model}</p>
                             <p className="prose sub">{a.summary}</p>

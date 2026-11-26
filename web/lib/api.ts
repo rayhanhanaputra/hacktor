@@ -91,7 +91,7 @@ export type Cost = {
 };
 export type Target = {
   id: number; path: string; priority: number; attack_surface: string; reason: string; status: string;
-  analysis: Record<string, { summary?: string; threat_model?: string; candidates?: number; error?: string }> | null;
+  analysis: Record<string, { summary?: string; threat_model?: string; candidates?: number; error?: string; skipped?: string }> | null;
 };
 export type Spec = { engine: "claude" | "codex"; model: string | null; effort: string | null };
 export type Routing = {
