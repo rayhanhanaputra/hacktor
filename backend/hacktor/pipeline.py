@@ -116,7 +116,7 @@ class Ctx:
                     repo_dir=self.repo, workspace=self.work / "agents" / stage / tag, codex=self.cfg.codex,
                     budget_usd=self.cfg.per_call_budget_usd, timeout_s=self.cfg.agent_timeout_s,
                 )
-            except (engines.EngineBlocked, engines.EngineTimeout):
+            except (engines.EngineBlocked, engines.EngineTimeout, engines.EngineRefused):
                 raise
             except engines.EngineError as e:
                 self.check()  # killed by Cancel / budget gone: report that, not the engine error
@@ -507,7 +507,20 @@ def _validate_one(ctx: Ctx, f: dict, prof: dict) -> None:
         history = json.dumps([{k: a.get(k) for k in ("attempt", "build_cmd", "run_cmd", "kernel_config", "verdict", "output_tail")}
                               for a in attempts], indent=1)
         p = engines.prompt(prompt_name, finding=_finding_brief(f), profile=prof, attempts=history or "[]")
-        d = ctx.ask("validate", ctx.routing.validate, p, schemas.POC, f"f{f['id']}-a{n}").data
+        try:
+            d = ctx.ask("validate", ctx.routing.validate, p, schemas.POC, f"f{f['id']}-a{n}").data
+        except engines.EngineRefused as e:
+            attempts.append({"attempt": n, "verdict": f"engine declined to write a PoC: {str(e)[:300]}"})
+            db.update("findings", f["id"], status="kept_static", validation_log=attempts)
+            ctx.log("validate", f"#{f['id']}: the engine declined to write a PoC; moved to manual validation", "warn")
+            return
+        except (Cancelled, BudgetExceeded):
+            raise
+        except engines.EngineError as e:
+            attempts.append({"attempt": n, "verdict": f"engine error: {str(e)[:300]}"})
+            db.update("findings", f["id"], status="kept_static", validation_log=attempts)
+            ctx.log("validate", f"#{f['id']}: PoC agent failed ({str(e)[:200]}); moved to manual validation", "warn")
+            return
         if d["give_up"]:
             attempts.append({"attempt": n, "verdict": "agent gave up", "notes": d["notes"]})
             break

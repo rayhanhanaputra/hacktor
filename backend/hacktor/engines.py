@@ -62,6 +62,11 @@ class EngineTimeout(EngineError):
     """The call hit agent_timeout_s. Not retried: a retry would likely burn the same time again."""
 
 
+class EngineRefused(EngineError):
+    """The model declined the request under its usage policy / safeguards. A policy decision,
+    not a fault: never retried, and the item goes to a human instead."""
+
+
 class EngineRateLimited(EngineError):
     """Transient provider throttling (429 / overloaded). Retried with a longer backoff."""
 
@@ -69,6 +74,8 @@ class EngineRateLimited(EngineError):
 # Account/policy refusals that last for hours: the engine is benched for the rest of the run.
 BLOCK_MARKERS = ("hardware key", "Daybreak isn't available", "Daybreak isn\u2019t available",
                  "not authorized", "usage limit", "please log in", "not logged in")
+# The model declined under its safeguards / usage policy.
+REFUSAL_MARKERS = ("safeguards flagged", "usage policy", "violates our policy", "cannot assist with this request")
 # Short-lived throttling: retry later, do not bench the engine.
 RATE_MARKERS = ("rate limit", "rate_limit", "429", "overloaded", "529", "too many requests")
 
@@ -77,6 +84,8 @@ def _classify(blob: str, msg: str) -> EngineError:
     low = blob.lower()
     if any(m.lower() in low for m in BLOCK_MARKERS):
         return EngineBlocked(msg)
+    if any(m in low for m in REFUSAL_MARKERS):
+        return EngineRefused(msg)
     if any(m in low for m in RATE_MARKERS):
         return EngineRateLimited(msg)
     return EngineError(msg)

@@ -49,6 +49,8 @@ ok(isinstance(engines._classify("HTTP 429 Too Many Requests", "m"), engines.Engi
 ok(isinstance(engines._classify("not authenticated with one of your authorized hardware keys", "m"), engines.EngineBlocked),
    "hardware-key refusal benches the engine")
 ok(type(engines._classify("connection reset", "m")) is engines.EngineError, "other errors are plain (retryable)")
+ok(isinstance(engines._classify("API Error: the model's safeguards flagged this message", "m"), engines.EngineRefused),
+   "a safeguards refusal is classified as a refusal (not retried)")
 
 # ---------------------------------------------------------------- retry
 real_ask = engines.ask
