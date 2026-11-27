@@ -514,7 +514,7 @@ class BenchCase(BaseModel):
 
 
 BENCH_OVERRIDES = {"preset", "routing", "max_targets", "max_validate", "max_ai_validate", "max_patch",
-                   "run_budget_usd", "include_paths"}
+                   "run_budget_usd", "include_paths", "install_deps", "sandbox_run_timeout_s", "deps_timeout_s"}
 
 
 class NewBench(BaseModel):

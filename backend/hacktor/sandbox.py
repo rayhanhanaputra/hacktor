@@ -160,8 +160,16 @@ def image_ok(image: str) -> bool:
     return subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode == 0
 
 
+
+def _deps_env() -> str:
+    from .deps import ENV_SCRIPT
+    return ENV_SCRIPT
+
+
+DEPS_ENV = _deps_env()
+
 def run(cfg: RunConfig, repo: Path, poc_dir: Path, build_cmd: str, run_cmd: str,
-        overlays: dict[str, Path] | None = None, run_id: int | None = None) -> SandboxResult:
+        overlays: dict[str, Path] | None = None, run_id: int | None = None, deps: Path | None = None) -> SandboxResult:
     """overlays maps repo-relative path -> host file to mount over /src/<path>
     (used to test patched sources without copying the whole repo)."""
     script = (
@@ -170,6 +178,7 @@ def run(cfg: RunConfig, repo: Path, poc_dir: Path, build_cmd: str, run_cmd: str,
         "export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1\n"
         "export RUST_BACKTRACE=1 GOTRACEBACK=single PYTHONDONTWRITEBYTECODE=1 NODE_OPTIONS=--stack-trace-limit=50\n"
         "export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1\n"
+        + DEPS_ENV +
         f"cd /poc\n( {build_cmd} ) 2>&1 | tail -c 20000 || {{ echo '[[BUILD_FAILED]]'; exit 97; }}\n"
         f"echo '[[RUN]]'\n( {run_cmd} ) 2>&1 | tail -c 60000\n"
     )
@@ -185,6 +194,8 @@ def run(cfg: RunConfig, repo: Path, poc_dir: Path, build_cmd: str, run_cmd: str,
         cmd += ["--runtime", cfg.sandbox_runtime]
     for rel, host in (overlays or {}).items():
         cmd += ["-v", f"{host}:/src/{rel}:ro"]
+    if deps and deps.is_dir():
+        cmd += ["-v", f"{deps}:/deps:rw"]
     cmd += [cfg.sandbox_image, "bash", "-c", script]
     try:
         p = procs.run(cmd, run_id, timeout=cfg.sandbox_run_timeout_s)

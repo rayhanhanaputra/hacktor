@@ -184,6 +184,16 @@ export default function SettingsView() {
               <p className="sub" style={{ margin: 0 }}>
                 Every PoC runs in a container with no network, a read-only repository, no capabilities and a non-root user.
               </p>
+              <label className="switch">
+                <input type="checkbox" checked={d.install_deps} onChange={(e) => set({ install_deps: e.target.checked })} />
+                <span className="track" />Install project dependencies before PoCs run
+              </label>
+              <div className="hint" style={{ marginTop: -8 }}>
+                Once per audit, a hardened container installs the project&apos;s packages (pip, npm, composer, bundler, maven, dotnet,
+                go, cargo) and builds C/C++ projects with ASan into <code>/deps</code>. PoCs then run the real code instead of stubs, so
+                far more bugs can be proven. This one step has network access, and some package managers evaluate project files
+                while resolving (a Gemfile is Ruby). PoC containers never get network.
+              </div>
               <div className="grid-form">
                 <div><label className="field">Image</label><input value={d.sandbox_image} onChange={(e) => set({ sandbox_image: e.target.value })} /><div className="hint">Built from backend/sandbox/Dockerfile.</div></div>
                 <div><label className="field">Memory limit</label><input value={d.sandbox_memory} onChange={(e) => set({ sandbox_memory: e.target.value })} /><div className="hint">Docker --memory, e.g. 4g.</div></div>

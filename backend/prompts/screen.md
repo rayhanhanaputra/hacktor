@@ -41,8 +41,8 @@ Then set `drop_certainty`:
   A doubtful drop goes to the AI validator instead of being discarded.
 For `keep`, set `drop_certainty` to `n/a` and `blocking_evidence` to null.
 
-Do **not** drop because: exploitation was not demonstrated, the impact is "only" DoS or an info
-leak, the attacker needs an ordinary account, a similar pattern elsewhere is safe, or the
+Do **not** drop because: exploitation was not demonstrated, the impact is "only" DoS, an info
+leak, a permission / metadata change or resource growth, the attacker needs an ordinary account, a similar pattern elsewhere is safe, or the
 analyst's description is imprecise (fix `file` / `line` / `function` instead). When in doubt,
 keep: later stages decide. Explain your verdict in `reason`.
 

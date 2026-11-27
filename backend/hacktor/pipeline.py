@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from . import db, engines, kernel, notify, procs, repo as repomod, sandbox, schemas
+from . import db, deps, engines, kernel, notify, procs, repo as repomod, sandbox, schemas
 from .config import REPOS_DIR, WORK_DIR, EngineSpec, Routing, RunConfig, cross_of
 
 SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, None: 5}
@@ -56,6 +56,8 @@ class Ctx:
     repo_url: str = ""
     commit: str = ""
     mode: str = "harness"            # harness | kernel-vm (decided at the validate stage)
+    deps_dir: Path | None = None     # /deps for PoC containers, once prepared (install_deps)
+    deps_note: str = ""              # what /deps holds, for the PoC prompts
     blocked: dict[str, str] = field(default_factory=dict)   # engine -> reason
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -410,7 +412,8 @@ def stage_screen(ctx: Ctx) -> None:
         d = res.data
         if res.engine != spec.engine:
             spec = EngineSpec(engine=res.engine)  # type: ignore[arg-type]
-        doubt = _doubtful_drop(d)
+        # two analyst engines finding it independently outweighs one screener dismissing it
+        doubt = _doubtful_drop(d) or (d["verdict"] == "drop" and "+" in (f.get("found_by") or ""))
         if d["verdict"] == "drop" and not doubt:
             status = "screened_out"
         else:  # a drop the screener could not back with a concrete guard goes to the AI validator, not the bin
@@ -475,6 +478,8 @@ def stage_validate(ctx: Ctx) -> None:
         return
 
     kept = db.rows("SELECT * FROM findings WHERE run_id=? AND status='kept'", (ctx.run_id,))
+    if kept:
+        ensure_deps(ctx, "validate")
     # OpenAI validated only candidates reachable by a low-privileged attacker without special
     # capabilities. Others still matter, but go to a human instead of the sandbox.
     allowed = set(ctx.cfg.validate_privileges)
@@ -493,7 +498,7 @@ def stage_validate(ctx: Ctx) -> None:
 
 
 # ========================================================================= AI validate
-AI_POC_ROUNDS = 2
+AI_POC_ROUNDS = 3
 
 
 def stage_ai_validate(ctx: Ctx) -> None:
@@ -515,6 +520,8 @@ def stage_ai_validate(ctx: Ctx) -> None:
     todo = todo[: ctx.cfg.max_ai_validate]
     ok, _ = sandbox.docker_ok()
     can_run = ok and ctx.mode != "kernel-vm" and sandbox.image_ok(ctx.cfg.sandbox_image)
+    if can_run:
+        ensure_deps(ctx, "ai_validate")
     ctx.log("ai_validate", f"AI-validating {len(todo)} finding(s) the sandbox could not decide"
             + ("" if can_run else " (sandbox unavailable: reasoning only, no PoC runs)"))
     ctx.pmap("ai_validate", lambda f: _ai_validate_one(ctx, f, route, can_run), todo)
@@ -546,7 +553,7 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
         last = n == AI_POC_ROUNDS or not can_run
         note = ("PoC rounds left: none. Give a final verdict (confirmed / refuted / inconclusive)." if last
                 else f"PoC rounds left: {AI_POC_ROUNDS - n}.")
-        p = engines.prompt("ai_validate", finding=_finding_brief(f), why=_why_not_sandboxed(f),
+        p = engines.prompt("ai_validate", finding=_finding_brief(f), why=_why_not_sandboxed(f), deps=_deps_prompt(ctx),
                            rounds=(json.dumps(rounds, indent=1) if rounds else "none yet") + "\n\n" + note)
         try:
             res = ctx.ask("ai_validate", spec, p, schemas.AI_VALIDATE, f"f{f['id']}-r{n}", context=_ctx_of(f))
@@ -569,7 +576,8 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
         adir = ctx.work / "ai-poc" / f"f{f['id']}" / f"round-{n + 1}"
         try:
             _write_poc(adir, d["poc"]["files"])
-            sr = sandbox.run(ctx.cfg, ctx.repo, adir, d["poc"]["build_cmd"], d["poc"]["run_cmd"], run_id=ctx.run_id)
+            sr = sandbox.run(ctx.cfg, ctx.repo, adir, d["poc"]["build_cmd"], d["poc"]["run_cmd"], run_id=ctx.run_id,
+                             deps=ctx.deps_dir)
             out = sr.output[-6000:] + ("\n[[TIMED OUT]]" if sr.timed_out else "")
         except ValueError as e:
             out = f"PoC rejected: {e}"
@@ -589,6 +597,7 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
     db.update("findings", f["id"], status=status, ai_validation={
         "verdict": verdict, "confidence": d.get("confidence"), "reasoning": d.get("reasoning"),
         "evidence": d.get("evidence"), "exploit_scenario": d.get("exploit_scenario"), "by": res.engine,
+        "proof": "sandbox" if verdict == "confirmed" and ran else ("reasoning" if verdict == "confirmed" else None),
         "rounds": rounds, "poc": d.get("poc") if rounds else None})
     ctx.log("ai_validate", f"#{f['id']}: {verdict} ({d.get('confidence')}) by {spec_label(spec)}"
             + (f" after {len(ran)} sandbox PoC round(s)" if ran else ""))
@@ -598,6 +607,34 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
 
 def _echo_of_screener(f: dict, engine: str) -> bool:
     return bool(f.get("screen_doubt")) and (f.get("screened_by") or "").split(":")[0] == engine
+
+
+_deps_lock = threading.Lock()
+
+
+def ensure_deps(ctx: Ctx, stage: str) -> None:
+    """Install dependencies / build the project once per audit (opt-in), before the first PoC."""
+    if not ctx.cfg.install_deps or ctx.mode == "kernel-vm" or ctx.deps_dir is not None:
+        return
+    with _deps_lock:
+        if ctx.deps_dir is not None:
+            return
+        note = deps.widen_checkout(ctx.repo, ctx.run_id)
+        if note:
+            ctx.log(stage, note)
+        ctx.log(stage, "installing dependencies / building the project for PoCs (network on for this step only)")
+        t0 = time.time()
+        d = ctx.work / "deps"
+        summary = deps.prepare(ctx.cfg, ctx.repo, d, ctx.run_id)
+        ctx.deps_dir, ctx.deps_note = d, summary
+        ctx.log(stage, f"dependencies ready in {time.time() - t0:.0f}s: " + "; ".join(summary.splitlines()[:12])[:900])
+
+
+def _deps_prompt(ctx: Ctx) -> str:
+    if ctx.deps_dir is None:
+        return ("No dependencies are installed (install_deps is off): stub third-party packages, and the "
+                "project's other files may be missing if the clone was scoped to include paths.")
+    return deps.USAGE + ctx.deps_note
 
 
 def _write_poc(dirp: Path, files: list[dict]) -> None:
@@ -620,7 +657,7 @@ def _run_attempt(ctx: Ctx, f: dict, adir: Path, d: dict, src_repo: Path | None =
                                   lambda m: ctx.log("validate", f"#{f['id']}: {m}"), patch=patch, work=ctx.work,
                                   run_id=ctx.run_id)
         return kernel.run_poc(ctx.cfg, vol, adir, d["build_cmd"], run_id=ctx.run_id)
-    return sandbox.run(ctx.cfg, src_repo or ctx.repo, adir, d["build_cmd"], d["run_cmd"], run_id=ctx.run_id)
+    return sandbox.run(ctx.cfg, src_repo or ctx.repo, adir, d["build_cmd"], d["run_cmd"], run_id=ctx.run_id, deps=ctx.deps_dir)
 
 
 def _verdict(sr: sandbox.SandboxResult, f: dict, expected: list[str]) -> tuple[bool, str]:
@@ -648,7 +685,8 @@ def _validate_one(ctx: Ctx, f: dict, prof: dict) -> None:
             break
         history = json.dumps([{k: a.get(k) for k in ("attempt", "build_cmd", "run_cmd", "kernel_config", "verdict", "output_tail")}
                               for a in attempts], indent=1)
-        p = engines.prompt(prompt_name, finding=_finding_brief(f), profile=prof, attempts=history or "[]")
+        p = engines.prompt(prompt_name, finding=_finding_brief(f), profile=prof, attempts=history or "[]",
+                           deps=_deps_prompt(ctx))
         try:
             d = ctx.ask("validate", ctx.routing.validate, p, schemas.POC, f"f{f['id']}-a{n}", context=_ctx_of(f)).data
         except engines.EngineRefused as e:

@@ -16,12 +16,15 @@ next attempt.
 ```
 
 ## Sandbox (fixed)
-- Ubuntu container, **no network** (no Maven/Gradle/pip/npm/NuGet downloads), ~2 CPUs, 4 GB RAM;
-  build + run must finish in ~120 s.
+- Ubuntu container, **no network** (nothing can be downloaded at PoC time), ~2 CPUs, 4 GB RAM;
+  build + run must finish in ~180 s.
 - Toolchains: clang/clang++ (ASan, UBSan, libFuzzer), gcc, make, cmake, rustc/cargo, go,
   OpenJDK (javac/java), Node.js + TypeScript (`node`, `tsc`), python3, php, ruby, .NET SDK (`dotnet`).
 - The repository is mounted **read-only at `/src`**. Your files are written to `/poc`
   (writable, the working directory). `build_cmd` and `run_cmd` run via `bash -c` in `/poc`.
+
+## Project dependencies
+{{deps}}
 
 ## What counts as reproduced (checked by the orchestrator, not by you)
 A crash report must appear **and** the reported function must be on the crash stack:
@@ -33,8 +36,8 @@ A crash report must appear **and** the reported function must be on the crash st
 So **let the exception propagate**: do not catch it in the harness, and do not throw one yourself.
 
 ## How to build a PoC
-Do **not** build the whole project. Build a **standalone harness**, and **prefer testing the
-original code over a reimplementation**: use the real source files from `/src` whenever their
+Do **not** build the whole project yourself (if `/deps/build` exists it is already built: link it). Build a
+**standalone harness**, and **prefer testing the original code over a reimplementation**: use the real source files from `/src` whenever their
 dependencies allow it; copy the vulnerable function only when they do not.
 - C/C++: compile only the target file(s) plus the minimum they need, with
   `-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1` and `-I/src/...`;

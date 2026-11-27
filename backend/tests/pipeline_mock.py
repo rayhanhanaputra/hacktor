@@ -58,7 +58,7 @@ def fake_ask(spec, *, stage, prompt_text, run_id, **kw):
 runs = []
 
 
-def fake_run(cfg, repo, poc_dir, build_cmd, run_cmd, overlays=None, run_id=None):
+def fake_run(cfg, repo, poc_dir, build_cmd, run_cmd, overlays=None, run_id=None, deps=None):
     runs.append(("patched" if overlays else "orig", build_cmd))
     if overlays:  # patched source -> clean
         return SandboxResult(ok=True, exit_code=0, output="ok", sanitizer=None, frames=[])

@@ -460,7 +460,7 @@ f_conf, f_ref, f_inc, f_done, f_echo = (_ai_finding(air, s, n) for s, n in
                                         (("kept_static", "conf"), ("kept", "ref"), ("kept_static", "inc"), ("reproduced", "done"),
                                          ("kept_static", "echo")))
 db.update("findings", f_echo, screen_doubt=1, screened_by="codex:gpt")
-calls, plans = [], {"conf": ["needs_poc", "confirmed"], "ref": ["refuted", "refuted"], "inc": ["needs_poc", "needs_poc", "needs_poc"],
+calls, plans = [], {"conf": ["needs_poc", "confirmed"], "ref": ["refuted", "refuted"], "inc": ["needs_poc"] * 4,
                     "echo": ["refuted", "refuted"]}
 poc = {"files": [{"path": "poc.py", "content": "print(1)"}], "build_cmd": "true", "run_cmd": "python3 poc.py", "expected_evidence": "payload in query"}
 no_poc = {"files": [], "build_cmd": "", "run_cmd": "", "expected_evidence": ""}
@@ -494,7 +494,8 @@ ok(st["inc"]["status"] == "kept_static" and json.loads(st["inc"]["ai_validation"
    "no final verdict after the last PoC round -> inconclusive, stays for a human")
 ok(st["done"]["status"] == "reproduced" and all(c[0] != "done" for c in calls), "sandbox-decided findings are not AI-validated")
 ok(all(c[1] == "codex" and c[2] == "ai_validate" for c in calls), "cross routing: the engine that did not find it validates")
-ok(len(ran) == 3 and [c[3] for c in calls if c[0] == "inc"] == [False, False, True], "PoC rounds are bounded and the last asks for a final verdict")
+ok(len(ran) == 4 and [c[3] for c in calls if c[0] == "inc"] == [False, False, False, True], "PoC rounds are bounded and the last asks for a final verdict")
+ok(json.loads(st["conf"]["ai_validation"])["proof"] == "sandbox", "a confirmation after a PoC run is marked as sandbox proof")
 
 # ---------------------------------------------------------------- benchmark (known CVEs)
 from hacktor import bench  # noqa: E402
@@ -559,5 +560,26 @@ db.init()
 ok(db.row("SELECT status FROM runs WHERE id=?", (live,))["status"] == "running", "db.init() from a script leaves running audits alone")
 db.init(server_start=True)
 ok(db.row("SELECT status FROM runs WHERE id=?", (live,))["status"] == "failed", "server start marks runs it can't resume as interrupted")
+
+# dependency prep: opt-in, mounted into PoC containers, env exported
+from hacktor import deps as depsmod  # noqa: E402
+ok(RunConfig().install_deps is False, "dependency install (network step) is opt-in")
+seen = {}
+real_procs_run = procs.run
+procs.run = lambda cmd, run_id=None, **kw: seen.setdefault("cmd", cmd) and __import__("subprocess").CompletedProcess(cmd, 0, "", "")
+try:
+    import tempfile as _tf
+    dd = Path(_tf.mkdtemp())
+    sandbox.run(RunConfig(), Path("/tmp"), Path("/tmp"), "true", "true", deps=dd)
+finally:
+    procs.run = real_procs_run
+ok(f"{dd}:/deps:rw" in seen["cmd"] and "none" in seen["cmd"] and "NODE_PATH=/deps/node/node_modules" in seen["cmd"][-1],
+   "PoC containers get /deps and its env, still without network")
+ok("--network" not in depsmod.PREP_SCRIPT and "--ignore-scripts" in depsmod.PREP_SCRIPT and "--no-scripts" in depsmod.PREP_SCRIPT,
+   "install step disables package lifecycle scripts")
+# a benchmark 'proven' needs a sandbox run, not an AI opinion alone
+ok(bench._proven({"status": "ai_confirmed", "ai_validation": json.dumps({"proof": "sandbox"})})
+   and not bench._proven({"status": "ai_confirmed", "ai_validation": json.dumps({"proof": "reasoning"})})
+   and bench._proven({"status": "reproduced", "ai_validation": None}), "proven = sandbox crash or AI confirmation with a PoC run")
 
 sys.exit(1 if FAILED else 0)

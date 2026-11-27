@@ -30,7 +30,7 @@ STARTER = BACKEND_DIR / "bench" / "starter.json"
 API = "https://api.github.com"
 LINE_SLACK = 12          # a finding within this many lines of the fixed code counts
 SCREENED_IN = ("kept", "kept_static", "reproduced", "not_reproduced", "duplicate", "ai_confirmed")
-PROVEN = ("reproduced", "duplicate", "ai_confirmed")
+PROVEN = ("reproduced", "duplicate")  # + ai_confirmed backed by a sandbox PoC run, see _proven
 
 
 class BenchError(RuntimeError):
@@ -158,6 +158,19 @@ def _near(f: dict, t: dict) -> bool:
     return bool(fn) and fn in t["functions"]
 
 
+def _proven(f: dict) -> bool:
+    """A crash reproduced by the sandbox, or an AI confirmation whose PoC actually ran.
+    A confirmation from reasoning alone is a lead, not a proof."""
+    if f["status"] in PROVEN:
+        return True
+    if f["status"] != "ai_confirmed":
+        return False
+    try:
+        return (json.loads(f.get("ai_validation") or "{}") or {}).get("proof") == "sandbox"
+    except (TypeError, ValueError):
+        return False
+
+
 def grade(case: dict) -> dict | None:
     """Grade a finished audit against the case's ground truth (None while it is running)."""
     run = db.row("SELECT status, error FROM runs WHERE id=?", (case["run_id"],))
@@ -167,11 +180,11 @@ def grade(case: dict) -> dict | None:
         return None
     truth = json.loads(case["truth"])
     files = {t["file"]: t for t in truth}
-    findings = db.rows("SELECT id, file, line, function, status, title FROM findings WHERE run_id=?", (case["run_id"],))
+    findings = db.rows("SELECT id, file, line, function, status, title, ai_validation FROM findings WHERE run_id=?", (case["run_id"],))
     hits = [f for f in findings if f["file"] in files and _near(f, files[f["file"]])]
     same_file = [f for f in findings if f["file"] in files and f not in hits]
     scouted = {t["path"] for t in db.rows("SELECT path FROM targets WHERE run_id=?", (case["run_id"],))}
-    proven = [f for f in hits if f["status"] in PROVEN]
+    proven = [f for f in hits if _proven(f)]
     kept = [f for f in hits if f["status"] in SCREENED_IN]
     if proven:
         outcome = "proven"

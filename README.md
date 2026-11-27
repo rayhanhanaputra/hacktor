@@ -162,6 +162,9 @@ The repository under audit is **untrusted input**:
 - **Only the orchestrator executes code, and only in a container**: no network, read-only source,
   all capabilities dropped, non-root, memory/CPU/pid limits, optional **gVisor** (`runsc`).
   Kernel PoCs additionally run inside a QEMU VM as an unprivileged user.
+- The optional dependency-install step is the only container with network. It runs with the same
+  hardening, sees only the clone and its own `/deps` folder, and disables package lifecycle scripts where
+  the package manager allows it.
 - Logins: no public sign-up, scrypt passwords, `HttpOnly` session cookies, CSRF header, rate-limited
   login. Every `/api` route requires a session.
 
@@ -192,7 +195,9 @@ coordinated disclosure.
 
 - PoCs are harnesses around the real source, not full builds. For whole-browser bugs, the
   project's own ASan build would be a better target (not automated yet).
-- The sandbox has no network, so third-party packages (Maven, pip, npm, NuGet) are stubbed, not installed.
+- PoC containers have no network. Turn on *Settings → Sandbox → Install project dependencies* to have
+  one hardened install step fetch the project's packages (and build C/C++ projects with ASan) first;
+  otherwise third-party packages are stubbed.
 - The kernel validator targets x86_64.
 - AI-validated findings are verdicts with evidence, not crashes. Treat them as strong leads for review.
 

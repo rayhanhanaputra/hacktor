@@ -204,7 +204,7 @@ class RunConfig(BaseModel):
     concurrency: int = Field(4, ge=1, le=32)
     validate_attempts: int = Field(4, ge=1, le=20)        # PoC write -> run -> feedback iterations
     validate_timeout_s: int = Field(900, ge=30)           # wall clock per candidate, all attempts
-    sandbox_run_timeout_s: int = Field(120, ge=10)        # per docker run (build + execute)
+    sandbox_run_timeout_s: int = Field(180, ge=10)        # per docker run (build + execute)
     agent_timeout_s: int = Field(1800, ge=60)             # per single agent call
     agent_retries: int = Field(2, ge=0, le=5)             # retries after a transient engine error (backoff 30s, 90s, ...)
     per_call_budget_usd: float = Field(3.0, gt=0)         # claude --max-budget-usd
@@ -218,6 +218,10 @@ class RunConfig(BaseModel):
                                  description="Docker --runtime, e.g. 'runsc' for gVisor (defense in depth). Empty = default runc.")
 
     # --- storage -------------------------------------------------------------
+    install_deps: bool = Field(False, description="Before PoCs run, install the project's dependencies (pip, npm, "
+                               "composer, bundler, maven, dotnet, go, cargo) and build C/C++ projects with ASan, so PoCs exercise the "
+                               "real code. This one install container has network access; PoC containers never do.")
+    deps_timeout_s: int = Field(2400, ge=60, le=14400)    # install / build step, once per audit
     keep_clone: bool = Field(False, description="Keep the cloned repository after the audit finishes (it is deleted by "
                                                 "default; revalidation clones the latest commit anyway).")
 
