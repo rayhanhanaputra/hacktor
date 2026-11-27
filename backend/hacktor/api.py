@@ -22,7 +22,7 @@ from .repo import parse_github_url
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    db.init()
+    db.init(server_start=True)
     auth.init()
     settings.load()
     scheduler.start()

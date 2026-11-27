@@ -553,4 +553,11 @@ ok(not dd({"verdict": "keep"}) and not dd({"verdict": "drop", "drop_certainty": 
    "doubtful or unsupported screener drops go to the AI validator")
 ok({"drop_certainty", "blocking_evidence"} <= set(schemas.SCREEN["required"]), "screen schema asks for drop evidence")
 
+# other processes (create-user, scripts) must not kill audits in flight; only server start does
+live = new_run("running")
+db.init()
+ok(db.row("SELECT status FROM runs WHERE id=?", (live,))["status"] == "running", "db.init() from a script leaves running audits alone")
+db.init(server_start=True)
+ok(db.row("SELECT status FROM runs WHERE id=?", (live,))["status"] == "failed", "server start marks runs it can't resume as interrupted")
+
 sys.exit(1 if FAILED else 0)

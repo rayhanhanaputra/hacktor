@@ -110,7 +110,9 @@ MIGRATIONS = {  # table -> {column: type}; added if an older DB lacks them
 }
 
 
-def init() -> None:
+def init(server_start: bool = False) -> None:
+    """Create / migrate the schema. Only the API server passes server_start=True: other
+    processes (create-user, CLI, maintenance scripts) must not touch runs in flight."""
     DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     DATA_DIR.chmod(0o700)  # settings contain API keys and notification credentials
     with conn() as c:
@@ -122,10 +124,11 @@ def init() -> None:
                     c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
         # Runs that were mid-flight when the server stopped can't resume (use Re-run);
         # queued runs stay queued and the scheduler picks them up again.
-        c.execute(
-            "UPDATE runs SET status='failed', error='interrupted: the server stopped while this audit was running' "
-            "WHERE status='running'"
-        )
+        if server_start:
+            c.execute(
+                "UPDATE runs SET status='failed', error='interrupted: the server stopped while this audit was running' "
+                "WHERE status='running'"
+            )
     DB_PATH.chmod(0o600)
 
 
