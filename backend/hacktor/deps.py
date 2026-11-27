@@ -97,9 +97,21 @@ bundle install --standalone --jobs 4 --retry 2'
 fi
 
 if [ -f pom.xml ]; then
-  step java 1200 'mvn -B -q -Dmaven.repo.local=/deps/java/m2 -DskipTests -Dmaven.javadoc.skip=true -Drat.skip=true -Dcheckstyle.skip=true
-dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=/deps/java/lib compile &&
+  step java 1200 'mvn -B -q -Dmaven.repo.local=/deps/java/m2 -DskipTests -Dmaven.javadoc.skip=true -Drat.skip=true \
+-Dcheckstyle.skip=true -Denforcer.skip=true dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=/deps/java/lib compile &&
 { for d in $(find . -path "*/target/classes" -type d); do mkdir -p /deps/java/classes && cp -a "$d"/. /deps/java/classes/; done; true; }'
+elif [ -x gradlew ] && { [ -f build.gradle ] || [ -f build.gradle.kts ]; }; then
+  cat > /tmp/hacktor-deps.gradle <<"GR"
+allprojects {
+  afterEvaluate { p ->
+    if (p.plugins.hasPlugin("java")) {
+      p.tasks.register("hacktorDeps", Copy) { from p.configurations.runtimeClasspath; into "/deps/java/lib" }
+    }
+  }
+}
+GR
+  step java 1500 'export GRADLE_USER_HOME=/deps/java/gradle; ./gradlew --no-daemon -q -I /tmp/hacktor-deps.gradle hacktorDeps classes -x test &&
+{ for d in $(find . -path "*/build/classes/*/main" -type d); do mkdir -p /deps/java/classes && cp -a "$d"/. /deps/java/classes/; done; true; }'
 fi
 
 if ls *.sln >/dev/null 2>&1 || find . -maxdepth 3 -name "*.csproj" | grep -q .; then
@@ -120,14 +132,14 @@ fi
 # C / C++: build the project itself with sanitizers, so a harness can link the real objects.
 SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1"
 if [ -f CMakeLists.txt ] && ! ls *.sln >/dev/null 2>&1; then
-  step c-build 1800 "cmake -S . -B /deps/build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
--DCMAKE_C_FLAGS='$SAN' -DCMAKE_CXX_FLAGS='$SAN' -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined
--DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
+  step c-build 1800 "cmake -S . -B /deps/build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \\
+-DCMAKE_C_FLAGS='$SAN' -DCMAKE_CXX_FLAGS='$SAN' -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined \\
+-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \\
 -DENABLE_GUI=OFF -DENABLE_DOCS=OFF -DENABLE_PYTHON_SCRIPTING=OFF -DENABLE_PYTHON_EXTENSION=OFF -Wno-dev && ninja -C /deps/build -k 0"
 elif [ -f meson.build ]; then
   step c-build 1800 "CC=clang CXX=clang++ meson setup /deps/build -Db_sanitize=address,undefined -Db_lundef=false -Dbuildtype=debug && ninja -C /deps/build -k 0"
 elif [ -x configure ] || [ -f configure.ac ]; then
-  step c-build 1800 "{ [ -x configure ] || autoreconf -fi; } && ./configure CC=clang CXX=clang++ CFLAGS='$SAN' CXXFLAGS='$SAN' LDFLAGS=-fsanitize=address,undefined
+  step c-build 1800 "{ [ -x configure ] || autoreconf -fi; } && ./configure CC=clang CXX=clang++ CFLAGS='$SAN' CXXFLAGS='$SAN' LDFLAGS=-fsanitize=address,undefined \\
 --disable-shared && make -k -j2; mkdir -p /deps/build && cp -a . /deps/build/"
 elif [ -f Makefile ] && ! [ -f package.json ]; then
   step c-build 1800 "make -k -j2 CC=clang CXX=clang++ CFLAGS='$SAN' CXXFLAGS='$SAN' LDFLAGS=-fsanitize=address,undefined; mkdir -p /deps/build && cp -a . /deps/build/"
