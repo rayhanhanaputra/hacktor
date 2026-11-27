@@ -10,6 +10,7 @@ const PRESETS: Record<string, { title: string; note: string }> = {
   cross: { title: "Cross-engine", note: "Recommended. Both engines analyse; the other engine judges each finding and reviews each patch." },
   "claude-only": { title: "Claude only", note: "Every stage on Claude Code." },
   "codex-only": { title: "Codex only", note: "Every stage on Codex." },
+  "gateway-only": { title: "Gateway only", note: "Every stage on the custom gateway's default model." },
   cheap: { title: "Quick scan", note: "One Sonnet analyst, no patch review. For smoke tests." },
 };
 

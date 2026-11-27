@@ -190,6 +190,38 @@ def _source_excerpt(repo_dir: Path, path: str, line: int | None, budget: int) ->
     return "\n".join(f"{i + 1}: {lines[i]}" for i in range(first, last))[:budget]
 
 
+MANIFESTS = ("pyproject.toml", "setup.cfg", "requirements.txt", "package.json", "tsconfig.json", "composer.json",
+             "Gemfile", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle.kts", "go.mod", "Cargo.toml",
+             "CMakeLists.txt", "meson.build", "Makefile")
+LAYOUT_STAGES = ("analyst", "screen", "validate", "ai_validate", "patch")
+
+
+def _layout(repo_dir: Path, near: str, limit: int = 400) -> str:
+    """The gateway cannot list the repository: give it the file tree (files near the target
+    first) so imports, package names and include paths in PoCs are right."""
+    skip = {".git", "node_modules", "vendor", "target", "build", "dist", "__pycache__"}
+    paths: list[str] = []
+    for p in repo_dir.rglob("*"):
+        if len(paths) > 20000:
+            break
+        rel = p.relative_to(repo_dir)
+        if p.is_file() and not (set(rel.parts) & skip) and not rel.parts[0].startswith("."):
+            paths.append(str(rel))
+    near_dir = str(Path(near).parent) if near else ""
+    paths.sort(key=lambda x: (not x.startswith(near_dir + "/") if near_dir not in ("", ".") else False, x.count("/"), x))
+    more = len(paths) - limit
+    return "\n".join(paths[:limit]) + (f"\n... and {more} more files" if more > 0 else "")
+
+
+def _manifests(repo_dir: Path, budget: int = 8000) -> str:
+    out = []
+    for name in MANIFESTS:
+        f = repo_dir / name
+        if f.is_file():
+            out.append(f"--- {name}\n{f.read_text(errors='replace')[:3000]}")
+    return "\n".join(out)[:budget]
+
+
 def _gateway(spec: EngineSpec, run_id: int, stage: str, prompt_text: str, schema: dict, repo_dir: Path,
              context: list[tuple[str, int | None]] | None, timeout_s: int) -> AgentResult:
     """One chat-completion call to the OpenAI-compatible gateway (e.g. 9Router). It has no tools,
@@ -207,6 +239,13 @@ def _gateway(spec: EngineSpec, run_id: int, stage: str, prompt_text: str, schema
             budget -= len(src)
         if budget <= 2000:
             break
+    if stage in LAYOUT_STAGES and repo_dir and repo_dir.is_dir():
+        near = (context or [("", None)])[0][0]
+        blocks.append(f"Repository layout (paths relative to the repo root, /src in the sandbox):\n```\n{_layout(repo_dir, near)}\n```")
+        if stage in ("validate", "ai_validate"):
+            m = _manifests(repo_dir)
+            if m:
+                blocks.append(f"Build manifests:\n```\n{m}\n```")
     instruction = "\n\n".join([
         prompt_text,
         "You cannot read files or run commands: work only from the source included below.",

@@ -95,6 +95,17 @@ PRESETS: dict[str, Routing] = {
         triage=EngineSpec(engine="codex", effort="high"),
         ai_validate=EngineSpec(engine="codex", effort="high"),
     ),
+    # Everything on the custom OpenAI-compatible gateway (its default model from Settings → Engines).
+    "gateway-only": Routing(
+        scout=EngineSpec(engine="gateway"),
+        analyst=[EngineSpec(engine="gateway")],
+        screen=EngineSpec(engine="gateway"),
+        validate=EngineSpec(engine="gateway"),
+        patch=EngineSpec(engine="gateway"),
+        patch_review=EngineSpec(engine="gateway"),
+        triage=EngineSpec(engine="gateway"),
+        ai_validate=EngineSpec(engine="gateway"),
+    ),
     # Single analyst, no patch review: for quick smoke runs.
     "cheap": Routing(
         scout=EngineSpec(engine="claude", model="haiku"),

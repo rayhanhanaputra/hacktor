@@ -582,4 +582,14 @@ ok(bench._proven({"status": "ai_confirmed", "ai_validation": json.dumps({"proof"
    and not bench._proven({"status": "ai_confirmed", "ai_validation": json.dumps({"proof": "reasoning"})})
    and bench._proven({"status": "reproduced", "ai_validation": None}), "proven = sandbox crash or AI confirmation with a PoC run")
 
+# gateway can't list files: PoC stages get the layout (target's directory first) and manifests
+import tempfile as _tf2  # noqa: E402
+lr = Path(_tf2.mkdtemp())
+for f in ("a/x.py", "b/c/y.py", "b/c/z.py", "pyproject.toml", ".git/HEAD", "node_modules/m/i.js"):
+    (lr / f).parent.mkdir(parents=True, exist_ok=True); (lr / f).write_text("[project]\n" if f.endswith("toml") else "x")
+lay = engines._layout(lr, "b/c/y.py").splitlines()
+ok(lay[:2] == ["b/c/y.py", "b/c/z.py"] and ".git/HEAD" not in lay and not any("node_modules" in x for x in lay), f"gateway layout ({lay})")
+ok("--- pyproject.toml" in engines._manifests(lr), "gateway PoC stages see build manifests")
+ok(PRESETS["gateway-only"].screen.engine == "gateway" and PRESETS["gateway-only"].ai_validate.engine == "gateway", "gateway-only preset")
+
 sys.exit(1 if FAILED else 0)
