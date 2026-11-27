@@ -11,6 +11,7 @@ import { ago, api, type Bench, type BenchCase, type BenchCaseRef, type BenchOutc
 const OUTCOME: Record<BenchOutcome, { l: string; tone: string; hint: string }> = {
   proven: { l: "Found + proven", tone: "good", hint: "A finding on the fixed code, reproduced in the sandbox or AI-validated" },
   found: { l: "Found", tone: "good", hint: "A screened-in finding on the fixed code (not proven)" },
+  refuted: { l: "Refuted by validator", tone: "warn", hint: "Passed the screener; the AI validator wrongly refuted it" },
   screened_out: { l: "Dropped by screen", tone: "warn", hint: "The analyst found it; the screener wrongly dropped it" },
   wrong_spot: { l: "Wrong spot", tone: "warn", hint: "Findings in the fixed file, but not at the fixed code" },
   not_scouted: { l: "Not scouted", tone: "bad", hint: "The fixed file never became an audit target" },
@@ -218,6 +219,7 @@ export function BenchDetail() {
         <Stat k="Recall" v={pct(s.recall)} s={`${s.by_outcome.proven + s.by_outcome.found} of ${s.graded} graded CVEs found`} dot="var(--good)" />
         <Stat k="Proven" v={pct(s.proven_rate)} s="found + reproduced / AI-validated" dot="var(--sev-critical)" />
         <Stat k="Dropped by screen" v={s.by_outcome.screened_out} s="analyst found, screener dropped" dot="var(--sev-medium)" />
+        <Stat k="Refuted by validator" v={s.by_outcome.refuted ?? 0} s="real bug, AI validator said no" dot="var(--sev-medium)" />
         <Stat k="Not scouted" v={s.by_outcome.not_scouted} s="fixed file never audited" />
         <Stat k="Other findings" v={s.other_findings} s="not this CVE: new bugs or noise" />
         <Stat k="Cost" v={usd(s.cost_usd)} s={`${s.graded}/${s.cases} graded${s.running ? ` · ${s.running} running` : ""}`} />

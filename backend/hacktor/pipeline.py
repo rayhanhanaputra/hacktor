@@ -541,6 +541,7 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
     spec = cross_of(f["found_by"], ctx.routing.analyst) if route == "cross" else route
     rounds: list[dict] = []
     d: dict = {}
+    pushed = False
     for n in range(AI_POC_ROUNDS + 1):
         last = n == AI_POC_ROUNDS or not can_run
         note = ("PoC rounds left: none. Give a final verdict (confirmed / refuted / inconclusive)." if last
@@ -557,6 +558,12 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
                       ai_validation={"verdict": "error", "reasoning": str(e)[:500], "by": spec.engine, "rounds": rounds})
             return
         d = res.data
+        if d["verdict"] == "refuted" and not rounds and not last and not pushed:
+            # Benchmarks: validators refuted real CVEs on reasoning alone. Make it test the guard first.
+            pushed = True
+            rounds.append({"round": 0, "note": "Refutation not accepted without a test. Write a PoC that feeds the "
+                           "attacker input through the guard you believe blocks it and prints what happens."})
+            continue
         if d["verdict"] != "needs_poc" or last or not d["poc"]["files"]:
             break
         adir = ctx.work / "ai-poc" / f"f{f['id']}" / f"round-{n + 1}"
@@ -572,6 +579,11 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
     verdict = d.get("verdict", "inconclusive")
     if verdict == "needs_poc":
         verdict = "inconclusive"
+    ran = [r for r in rounds if r.get("round")]
+    if verdict == "refuted" and not ran and _echo_of_screener(f, res.engine):
+        # the same engine that doubted it at screening refuting it again, untested, is not a second opinion
+        ctx.log("ai_validate", f"#{f['id']}: untested refutation by the screener's own engine; kept for human review")
+        verdict = "inconclusive"
     status = {"confirmed": "ai_confirmed", "refuted": "ai_refuted"}.get(
         verdict, "not_reproduced" if f["status"] == "not_reproduced" else "kept_static")
     db.update("findings", f["id"], status=status, ai_validation={
@@ -579,9 +591,13 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
         "evidence": d.get("evidence"), "exploit_scenario": d.get("exploit_scenario"), "by": res.engine,
         "rounds": rounds, "poc": d.get("poc") if rounds else None})
     ctx.log("ai_validate", f"#{f['id']}: {verdict} ({d.get('confidence')}) by {spec_label(spec)}"
-            + (f" after {len(rounds)} sandbox PoC round(s)" if rounds else ""))
+            + (f" after {len(ran)} sandbox PoC round(s)" if ran else ""))
     if status == "ai_confirmed":
         notify.reproduced(f["id"], "AI-validated")
+
+
+def _echo_of_screener(f: dict, engine: str) -> bool:
+    return bool(f.get("screen_doubt")) and (f.get("screened_by") or "").split(":")[0] == engine
 
 
 def _write_poc(dirp: Path, files: list[dict]) -> None:

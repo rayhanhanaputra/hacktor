@@ -456,9 +456,12 @@ def _ai_finding(rid, status, title):
                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (rid, title, "app/db.py", 10, "find_user", "sqli", status, "high", "high",
                                                            "claude", "d", time.time()))
 air = new_run()
-f_conf, f_ref, f_inc, f_done = (_ai_finding(air, s, n) for s, n in
-                                (("kept_static", "conf"), ("kept", "ref"), ("kept_static", "inc"), ("reproduced", "done")))
-calls, plans = [], {"conf": ["needs_poc", "confirmed"], "ref": ["refuted"], "inc": ["needs_poc", "needs_poc", "needs_poc"]}
+f_conf, f_ref, f_inc, f_done, f_echo = (_ai_finding(air, s, n) for s, n in
+                                        (("kept_static", "conf"), ("kept", "ref"), ("kept_static", "inc"), ("reproduced", "done"),
+                                         ("kept_static", "echo")))
+db.update("findings", f_echo, screen_doubt=1, screened_by="codex:gpt")
+calls, plans = [], {"conf": ["needs_poc", "confirmed"], "ref": ["refuted", "refuted"], "inc": ["needs_poc", "needs_poc", "needs_poc"],
+                    "echo": ["refuted", "refuted"]}
 poc = {"files": [{"path": "poc.py", "content": "print(1)"}], "build_cmd": "true", "run_cmd": "python3 poc.py", "expected_evidence": "payload in query"}
 no_poc = {"files": [], "build_cmd": "", "run_cmd": "", "expected_evidence": ""}
 
@@ -484,7 +487,9 @@ finally:
 st = {r["title"]: r for r in db.rows("SELECT title, status, ai_validation FROM findings WHERE run_id=?", (air,))}
 ok(st["conf"]["status"] == "ai_confirmed" and json.loads(st["conf"]["ai_validation"])["rounds"][0]["output_tail"].endswith("1=1"),
    "AI validator confirms after a sandbox PoC round, output kept as evidence")
-ok(st["ref"]["status"] == "ai_refuted", "AI validator refutes (kept findings without a sandbox verdict too)")
+ok(st["ref"]["status"] == "ai_refuted" and [c[0] for c in calls].count("ref") == 2,
+   "AI validator refutes, but only after being asked once to test the guard")
+ok(st["echo"]["status"] == "kept_static", "the screener's own engine refuting its doubt untested is not final: a human decides")
 ok(st["inc"]["status"] == "kept_static" and json.loads(st["inc"]["ai_validation"])["verdict"] == "inconclusive",
    "no final verdict after the last PoC round -> inconclusive, stays for a human")
 ok(st["done"]["status"] == "reproduced" and all(c[0] != "done" for c in calls), "sandbox-decided findings are not AI-validated")
@@ -531,6 +536,10 @@ _bf(cs[2]["run_id"], 41, "screened_out")                     # analyst found it,
 db.execute("INSERT INTO targets(run_id,path,priority,status) VALUES (?,?,?,?)", (cs[3]["run_id"], "src/other.c", 5, "analyzed"))
 got = [c["result"]["outcome"] for c in bench.refresh(bid)]
 ok(got == ["proven", "found", "screened_out", "not_scouted"], f"grading outcomes ({got})")
+_bf(cs[2]["run_id"], 42, "ai_refuted")                       # passed the screener, validator said no
+got = [c["result"]["outcome"] for c in bench.refresh(bid)]
+ok(got[2] == "refuted", f"a validator-refuted hit is its own outcome, not 'found' ({got})")
+db.execute("DELETE FROM findings WHERE run_id=? AND status='ai_refuted'", (cs[2]["run_id"],))
 s = bench.summary(bench.refresh(bid))
 ok(s["recall"] == 0.5 and s["proven_rate"] == 0.25 and s["graded"] == 4, f"recall / proven rate ({s['recall']}, {s['proven_rate']})")
 ok(RunConfig(commit="a" * 40).commit == "a" * 40, "audits can be pinned to a commit")

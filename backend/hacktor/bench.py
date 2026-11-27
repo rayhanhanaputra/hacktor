@@ -29,7 +29,7 @@ from .config import BACKEND_DIR, DEFAULT_EXTENSIONS
 STARTER = BACKEND_DIR / "bench" / "starter.json"
 API = "https://api.github.com"
 LINE_SLACK = 12          # a finding within this many lines of the fixed code counts
-SCREENED_IN = ("kept", "kept_static", "reproduced", "not_reproduced", "duplicate", "ai_confirmed", "ai_refuted")
+SCREENED_IN = ("kept", "kept_static", "reproduced", "not_reproduced", "duplicate", "ai_confirmed")
 PROVEN = ("reproduced", "duplicate", "ai_confirmed")
 
 
@@ -177,6 +177,8 @@ def grade(case: dict) -> dict | None:
         outcome = "proven"
     elif kept:
         outcome = "found"
+    elif any(f["status"] == "ai_refuted" for f in hits):
+        outcome = "refuted"               # it got past the screener; the AI validator wrongly refuted it
     elif hits:
         outcome = "screened_out"          # the analyst found it, the screener dropped it
     elif same_file:
@@ -197,9 +199,9 @@ def refresh(bench_id: int) -> list[dict]:
     """Cases of a benchmark, grading any whose audit has finished since the last look."""
     out = []
     for c in db.rows("SELECT * FROM bench_cases WHERE bench_id=? ORDER BY id", (bench_id,)):
-        if c["run_id"] and not c["result"]:
+        if c["run_id"]:  # re-graded every look (cheap), so grading fixes apply to finished benchmarks
             res = grade(c)
-            if res is not None:
+            if res is not None and not (res["outcome"] == "deleted" and c["result"]):  # keep a deleted audit's grade
                 db.update("bench_cases", c["id"], result=res)
                 c["result"] = json.dumps(res)
         for k in ("meta", "truth", "result"):
@@ -211,7 +213,7 @@ def refresh(bench_id: int) -> list[dict]:
     return out
 
 
-OUTCOMES = ("proven", "found", "screened_out", "wrong_spot", "not_scouted", "missed", "deleted")
+OUTCOMES = ("proven", "found", "refuted", "screened_out", "wrong_spot", "not_scouted", "missed", "deleted")
 
 
 def summary(cases: list[dict]) -> dict:

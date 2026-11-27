@@ -208,7 +208,7 @@ export type BenchCaseRef = {
   id: string; repo_url: string; fix_commit: string; summary?: string | null; severity?: string | null; cwes?: string[];
   ecosystem?: string | null; language?: string | null; published?: string | null;
 };
-export type BenchOutcome = "proven" | "found" | "screened_out" | "wrong_spot" | "not_scouted" | "missed" | "deleted";
+export type BenchOutcome = "proven" | "found" | "refuted" | "screened_out" | "wrong_spot" | "not_scouted" | "missed" | "deleted";
 export type BenchResult = {
   outcome: BenchOutcome; run_status?: string; run_error?: string | null; hits?: number; other_findings?: number; cost_usd?: number;
   finding?: { id: number; title: string; status: string } | null;
