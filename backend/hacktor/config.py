@@ -167,6 +167,8 @@ class RunConfig(BaseModel):
 
     # --- scope -------------------------------------------------------------
     ref: str | None = Field(None, description="Branch/tag to clone (default branch if empty)")
+    commit: str | None = Field(None, pattern=r"^[0-9a-fA-F]{7,40}$",
+                               description="Audit this exact commit (benchmarks: the parent of a CVE's fix)")
     include_paths: list[str] = Field(
         default_factory=list,
         description="Only audit these sub-paths, e.g. ['net/ipv4', 'fs/ext4']. "

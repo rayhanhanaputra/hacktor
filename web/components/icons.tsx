@@ -34,3 +34,4 @@ export const IconRefresh = ({ size }: P) => (<svg {...base(size)}><path d="M20 1
 export const IconTrash = ({ size }: P) => (<svg {...base(size)}><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" /></svg>);
 export const IconMenu = ({ size }: P) => (<svg {...base(size)}><path d="M4 6h16M4 12h16M4 18h16" /></svg>);
 export const IconLogout = ({ size }: P) => (<svg {...base(size)}><path d="M9 4H6a2 2 0 00-2 2v12a2 2 0 002 2h3M16 17l5-5-5-5M21 12H9" /></svg>);
+export const IconTarget = ({ size }: P) => (<svg {...base(size)}><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="4" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3" /></svg>);

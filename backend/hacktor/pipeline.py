@@ -272,6 +272,14 @@ def stage_scout(ctx: Ctx) -> None:
 
     ctx.pmap("scout", one, enumerate(batches))
     chosen = sorted(picked.values(), key=lambda t: (-t["priority"], -heur.get(t["path"], 0)))[: ctx.cfg.max_targets]
+    # Free target slots go to the best-scored files the scout passed over: in small scopes the
+    # scout skipping a file is the most common reason a real bug is never looked at.
+    room = ctx.cfg.max_targets - len(chosen)
+    fill = [{"path": p, "priority": 1, "attack_surface": "", "reason": "heuristic fill-in (scout passed it over)"}
+            for p, _, _ in ranked if p not in picked][: max(room, 0)]
+    if fill:
+        ctx.log("scout", f"{len(fill)} free target slot(s) filled from the heuristic ranking")
+    chosen += fill
     for t in chosen:
         db.execute(
             "INSERT INTO targets(run_id, path, priority, attack_surface, reason) VALUES (?,?,?,?,?)",
@@ -402,15 +410,30 @@ def stage_screen(ctx: Ctx) -> None:
         d = res.data
         if res.engine != spec.engine:
             spec = EngineSpec(engine=res.engine)  # type: ignore[arg-type]
-        status = "screened_out" if d["verdict"] == "drop" else ("kept" if d["sanitizer_detectable"] else "kept_static")
-        db.update("findings", f["id"], status=status, screen_reason=d["reason"], severity=d["severity"],
+        doubt = _doubtful_drop(d)
+        if d["verdict"] == "drop" and not doubt:
+            status = "screened_out"
+        else:  # a drop the screener could not back with a concrete guard goes to the AI validator, not the bin
+            status = "kept" if d["sanitizer_detectable"] and not doubt else "kept_static"
+        db.update("findings", f["id"], status=status, screen_reason=d["reason"], severity=d["severity"], screen_doubt=int(doubt),
                   cvss=d.get("cvss_score"), cvss_vector=d.get("cvss_vector"), privilege=d.get("attacker_privilege"),
                   screened_by=spec_label(spec), file=_rel(d["file"]) if d["file"] else f["file"], line=d["line"],
                   function=d["function"] or f["function"])
 
     ctx.pmap("screen", one, cands)
+    doubts = db.row("SELECT COUNT(*) n FROM findings WHERE run_id=? AND screen_doubt=1", (ctx.run_id,))["n"]
+    if doubts:
+        ctx.log("screen", f"{doubts} doubtful drop(s) (no concrete guard cited) passed on to the AI validator")
     counts = db.rows("SELECT status, COUNT(*) n FROM findings WHERE run_id=? GROUP BY status", (ctx.run_id,))
     ctx.log("screen", "after screening: " + ", ".join(f"{c['status']}={c['n']}" for c in counts))
+
+
+def _doubtful_drop(d: dict) -> bool:
+    """Benchmarks on real CVEs showed the screener dropping true bugs on a hunch. A drop only
+    sticks when it is certain AND names the guard / reason; anything else is a doubt."""
+    if d.get("verdict") != "drop":
+        return False
+    return d.get("drop_certainty") != "certain" or not (d.get("blocking_evidence") or "").strip()
 
 
 def _ctx_of(f: dict) -> list[tuple[str, int | None]]:
@@ -478,13 +501,15 @@ def stage_ai_validate(ctx: Ctx) -> None:
     optional sandbox PoC that shows the effect), so only genuinely unclear ones reach a human
     as "needs manual validation". Humans still review everything at the end."""
     route = ctx.routing.ai_validate
-    todo = db.rows("SELECT * FROM findings WHERE run_id=? AND status IN ('kept_static','kept')", (ctx.run_id,))
+    # also the ones whose crash PoC failed (a non-crash bug framed as a crash, or a weak harness)
+    todo = db.rows("SELECT * FROM findings WHERE run_id=? AND status IN ('kept_static','kept','not_reproduced')", (ctx.run_id,))
     if not todo:
         return
     if route is None:
         ctx.log("ai_validate", f"AI validator is off in the routing: {len(todo)} finding(s) stay for manual validation")
         return
-    todo.sort(key=lambda f: (SEV_RANK.get(f["severity"], 5), CONF_RANK.get(f["confidence"], 3)))
+    todo.sort(key=lambda f: (f["status"] == "not_reproduced", bool(f.get("screen_doubt")),
+                             SEV_RANK.get(f["severity"], 5), CONF_RANK.get(f["confidence"], 3)))
     if len(todo) > ctx.cfg.max_ai_validate:
         ctx.log("ai_validate", f"{len(todo) - ctx.cfg.max_ai_validate} finding(s) over the AI validation limit stay manual", "warn")
     todo = todo[: ctx.cfg.max_ai_validate]
@@ -501,6 +526,12 @@ def _why_not_sandboxed(f: dict) -> str:
         last = (json.loads(log) if isinstance(log, str) else log or [])[-1].get("verdict")
     except (IndexError, AttributeError, TypeError, json.JSONDecodeError):
         last = None
+    if f.get("screen_doubt"):
+        return ("the screener leaned towards a false positive but could not cite a concrete guard "
+                f"(its reason: {(f.get('screen_reason') or '')[:400]}). Check that reason against the code")
+    if f["status"] == "not_reproduced":
+        return (f"a crash PoC was tried and did not reproduce ({last or 'no crash'}). That is not proof it is "
+                "false: the bug may not be a crash at all (e.g. pollution, injection, logic), or the harness was weak")
     if f["status"] == "kept":
         return last or "over the PoC limit, or the sandbox was unavailable"
     return last or "not demonstrable as a crash (screener: not sanitizer/panic/exception detectable)"
@@ -522,7 +553,7 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
             raise
         except engines.EngineError as e:
             ctx.log("ai_validate", f"#{f['id']}: validator failed ({str(e)[:200]}); stays for manual validation", "warn")
-            db.update("findings", f["id"], status="kept_static",
+            db.update("findings", f["id"], status="not_reproduced" if f["status"] == "not_reproduced" else "kept_static",
                       ai_validation={"verdict": "error", "reasoning": str(e)[:500], "by": spec.engine, "rounds": rounds})
             return
         d = res.data
@@ -541,7 +572,8 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
     verdict = d.get("verdict", "inconclusive")
     if verdict == "needs_poc":
         verdict = "inconclusive"
-    status = {"confirmed": "ai_confirmed", "refuted": "ai_refuted"}.get(verdict, "kept_static")
+    status = {"confirmed": "ai_confirmed", "refuted": "ai_refuted"}.get(
+        verdict, "not_reproduced" if f["status"] == "not_reproduced" else "kept_static")
     db.update("findings", f["id"], status=status, ai_validation={
         "verdict": verdict, "confidence": d.get("confidence"), "reasoning": d.get("reasoning"),
         "evidence": d.get("evidence"), "exploit_scenario": d.get("exploit_scenario"), "by": res.engine,
@@ -867,7 +899,7 @@ def revalidate(fid: int) -> None:
     work = WORK_DIR / str(r["id"]) / "reval" / f"f{fid}-{int(time.time())}"
     try:
         sub_cfg = cfg.model_copy(update={"include_paths": sorted(set(cfg.include_paths) | {str(Path(f["file"]).parent) or "."})
-                                         if cfg.include_paths else []})
+                                         if cfg.include_paths else [], "commit": None})
         path, sha = repomod.clone_to(r["repo_url"], work / "repo", sub_cfg)
         out["sha"] = sha
         out["same_commit"] = sha == r["commit_sha"]

@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from . import auth, db, engine_auth, engines, kernel, notify, pipeline, report, sandbox, scheduler, settings
+from . import auth, bench, db, engine_auth, engines, kernel, notify, pipeline, report, sandbox, scheduler, settings
 from .config import BACKEND_DIR, DB_PATH, PRESETS, REPOS_DIR, WORK_DIR, EngineSpec
 from .repo import parse_github_url
 
@@ -498,6 +498,103 @@ def events(rid: int, after: int = 0, limit: int = 500) -> list[dict]:
 @app.get("/api/runs/{rid}/findings")
 def run_findings(rid: int) -> list[dict]:
     return db.rows(f"SELECT {ROW_COLS} FROM findings f JOIN runs r ON r.id=f.run_id WHERE f.run_id=? ORDER BY f.id", (rid,))
+
+
+# ====================================================================== benchmarks
+class BenchCase(BaseModel):
+    id: str = Field(max_length=120)
+    repo_url: str = Field(max_length=300)
+    fix_commit: str = Field(pattern=r"^[0-9a-fA-F]{7,40}$")
+    summary: str | None = Field(None, max_length=2000)
+    severity: str | None = Field(None, max_length=20)
+    cwes: list[str] = Field(default_factory=list, max_length=20)
+    ecosystem: str | None = Field(None, max_length=40)
+    language: str | None = Field(None, max_length=40)
+    published: str | None = Field(None, max_length=20)
+
+
+BENCH_OVERRIDES = {"preset", "routing", "max_targets", "max_validate", "max_ai_validate", "max_patch",
+                   "run_budget_usd", "include_paths"}
+
+
+class NewBench(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    cases: list[BenchCase] = Field(min_length=1, max_length=200)
+    scope: Literal["fix-dirs", "repo"] = "fix-dirs"
+    overrides: dict[str, Any] = Field(default_factory=dict)
+
+
+class BenchRef(BaseModel):
+    ref: str = Field(min_length=3, max_length=300)
+
+
+@app.get("/api/bench/starter")
+def bench_starter() -> dict:
+    return bench.starter()
+
+
+@app.post("/api/bench/resolve")
+def bench_resolve(body: BenchRef) -> list[dict]:
+    try:
+        return bench.resolve(body.ref)
+    except bench.BenchError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/bench")
+def bench_create(body: NewBench) -> dict:
+    bad = set(body.overrides) - BENCH_OVERRIDES
+    if bad:
+        raise HTTPException(400, f"not allowed in a benchmark: {sorted(bad)}")
+    for c in body.cases:
+        try:
+            parse_github_url(c.repo_url)
+        except ValueError as e:
+            raise HTTPException(400, f"{c.id}: {e}") from e
+    try:
+        settings.run_config(body.overrides).resolved_routing()  # fail fast on a bad preset/routing
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    bid = bench.create(body.name, [c.model_dump() for c in body.cases], body.scope, body.overrides, _enqueue)
+    return {"id": bid}
+
+
+@app.get("/api/bench")
+def bench_list() -> list[dict]:
+    out = []
+    for b in db.rows("SELECT * FROM bench ORDER BY id DESC LIMIT 200"):
+        b["config"] = json.loads(b["config"])
+        b["summary"] = bench.summary(bench.refresh(b["id"]))
+        out.append(b)
+    return out
+
+
+@app.get("/api/bench/{bid}")
+def bench_get(bid: int) -> dict:
+    b = db.row("SELECT * FROM bench WHERE id=?", (bid,))
+    if not b:
+        raise HTTPException(404, "benchmark not found")
+    b["config"] = json.loads(b["config"])
+    b["cases"] = bench.refresh(bid)
+    b["summary"] = bench.summary(b["cases"])
+    return b
+
+
+@app.delete("/api/bench/{bid}")
+def bench_delete(bid: int, with_audits: bool = False) -> dict:
+    if not db.row("SELECT id FROM bench WHERE id=?", (bid,)):
+        raise HTTPException(404)
+    skipped = []
+    if with_audits:
+        for c in db.rows("SELECT run_id FROM bench_cases WHERE bench_id=? AND run_id IS NOT NULL", (bid,)):
+            r = db.row("SELECT status FROM runs WHERE id=?", (c["run_id"],))
+            if r and r["status"] in ("running", "queued"):
+                skipped.append(c["run_id"])
+            elif r:
+                _delete_run(c["run_id"])
+    db.execute("DELETE FROM bench_cases WHERE bench_id=?", (bid,))
+    db.execute("DELETE FROM bench WHERE id=?", (bid,))
+    return {"deleted": True, "skipped_running_audits": skipped}
 
 
 # ====================================================================== findings

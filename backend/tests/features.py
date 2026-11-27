@@ -491,4 +491,57 @@ ok(st["done"]["status"] == "reproduced" and all(c[0] != "done" for c in calls), 
 ok(all(c[1] == "codex" and c[2] == "ai_validate" for c in calls), "cross routing: the engine that did not find it validates")
 ok(len(ran) == 3 and [c[3] for c in calls if c[0] == "inc"] == [False, False, True], "PoC rounds are bounded and the last asks for a final verdict")
 
+# ---------------------------------------------------------------- benchmark (known CVEs)
+from hacktor import bench  # noqa: E402
+FAKE_GH = {
+    "/repos/acme/lib/commits/" + "f" * 40: {"parents": [{"sha": "a" * 40}], "files": [
+        {"filename": "src/parse.c", "status": "modified",
+         "patch": "@@ -40,7 +40,9 @@ static int parse_header(struct ctx *c)\n ctx\n-  memcpy(buf, p, n);\n+  if (n > sizeof buf) return -1;\n"},
+        {"filename": "tests/test_parse.c", "status": "modified", "patch": "@@ -1,2 +1,3 @@\n x\n"},
+        {"filename": "CHANGELOG.md", "status": "modified", "patch": "@@ -1,2 +1,3 @@\n x\n"}]},
+    "/advisories?cve_id=CVE-2026-1111": [{"ghsa_id": "GHSA-aaaa-bbbb-cccc", "cve_id": "CVE-2026-1111", "summary": "overflow", "severity": "high",
+                                          "cwes": [{"cwe_id": "CWE-787"}], "published_at": "2026-09-01T00:00:00Z", "vulnerabilities": [],
+                                          "references": ["https://nvd.nist.gov/x", "https://github.com/acme/lib/commit/" + "f" * 40]}],
+}
+real_get = bench._get
+bench._get = lambda path: FAKE_GH[path]
+try:
+    refs = bench.resolve("CVE-2026-1111")
+    ok(refs[0]["repo_url"] == "https://github.com/acme/lib" and refs[0]["fix_commit"] == "f" * 40, "CVE id resolves to its fix commit")
+    vuln, truth = bench.ground_truth("https://github.com/acme/lib", "f" * 40)
+    ok(vuln == "a" * 40 and truth == [{"file": "src/parse.c", "ranges": [[40, 46]], "functions": ["parse_header"]}],
+       f"ground truth = pre-fix hunk lines + function, tests and changelogs ignored ({truth})")
+    queued = []
+    bid = bench.create("t", refs * 4, "fix-dirs", {"max_targets": 3}, lambda url, ov: queued.append(ov) or new_run("done"))
+finally:
+    bench._get = real_get
+ok(queued[0]["commit"] == "a" * 40 and queued[0]["include_paths"] == ["src"] and queued[0]["max_targets"] == 3,
+   "benchmark audits the parent commit, scoped to the fixed directories")
+cs = db.rows("SELECT * FROM bench_cases WHERE bench_id=? ORDER BY id", (bid,))
+
+
+def _bf(rid, line, status, fn="x", file="src/parse.c"):
+    db.execute("INSERT INTO findings(run_id,title,file,line,function,bug_class,status,description,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+               (rid, "t", file, line, fn, "oob", status, "d", time.time()))
+
+
+_bf(cs[0]["run_id"], 43, "reproduced")                       # proven
+_bf(cs[1]["run_id"], 200, "kept_static", fn="parse_header")  # found via function name
+_bf(cs[2]["run_id"], 41, "screened_out")                     # analyst found it, screen dropped it
+db.execute("INSERT INTO targets(run_id,path,priority,status) VALUES (?,?,?,?)", (cs[3]["run_id"], "src/other.c", 5, "analyzed"))
+got = [c["result"]["outcome"] for c in bench.refresh(bid)]
+ok(got == ["proven", "found", "screened_out", "not_scouted"], f"grading outcomes ({got})")
+s = bench.summary(bench.refresh(bid))
+ok(s["recall"] == 0.5 and s["proven_rate"] == 0.25 and s["graded"] == 4, f"recall / proven rate ({s['recall']}, {s['proven_rate']})")
+ok(RunConfig(commit="a" * 40).commit == "a" * 40, "audits can be pinned to a commit")
+ok(len(bench.starter()["cases"]) >= 20, "starter suite ships real advisories")
+
+# screener: a drop sticks only when certain and backed by a cited guard
+dd = pipeline._doubtful_drop
+ok(not dd({"verdict": "keep"}) and not dd({"verdict": "drop", "drop_certainty": "certain", "blocking_evidence": "a.c:10 len check"})
+   and dd({"verdict": "drop", "drop_certainty": "doubtful", "blocking_evidence": "a.c:10"})
+   and dd({"verdict": "drop", "drop_certainty": "certain", "blocking_evidence": " "}) and dd({"verdict": "drop"}),
+   "doubtful or unsupported screener drops go to the AI validator")
+ok({"drop_certainty", "blocking_evidence"} <= set(schemas.SCREEN["required"]), "screen schema asks for drop evidence")
+
 sys.exit(1 if FAILED else 0)

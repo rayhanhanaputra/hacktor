@@ -81,7 +81,9 @@ def clone_to(url: str, dest: Path, cfg: RunConfig, run_id: int | None = None) ->
            "-c", "core.hooksPath=/dev/null"]
     if cfg.include_paths:
         cmd += ["--filter=blob:none", "--sparse"]
-    if cfg.ref:
+    if cfg.commit:
+        cmd += ["--no-checkout"]  # the default branch's tip is not what we audit
+    elif cfg.ref:
         cmd += ["--branch", cfg.ref]
     cmd += [f"https://github.com/{owner}/{name}.git", str(dest)]
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
@@ -90,6 +92,10 @@ def clone_to(url: str, dest: Path, cfg: RunConfig, run_id: int | None = None) ->
         _git(["git", "-C", str(dest), "sparse-checkout", "set", "--no-cone", *[
                 p.strip("/") + "/" if not Path(p).suffix else p.strip("/") for p in cfg.include_paths
               ]], run_id, env, 3600)
+    if cfg.commit:
+        _git(["git", "-C", str(dest), "fetch", "--depth", "1", *(["--filter=blob:none"] if cfg.include_paths else []),
+              "origin", cfg.commit], run_id, env, 3600)
+        _git(["git", "-C", str(dest), "checkout", "-q", "--detach", "FETCH_HEAD"], run_id, env, 3600)
     sha = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
                          check=True, capture_output=True, text=True).stdout.strip()
     return dest, sha

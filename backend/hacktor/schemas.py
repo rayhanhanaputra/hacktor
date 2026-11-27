@@ -60,6 +60,10 @@ ANALYST = obj({
 
 SCREEN = obj({
     "verdict": enum("keep", "drop"),
+    # drop only: "certain" = a concrete guard / unreachable state you can cite in blocking_evidence;
+    # "doubtful" = it looks like a false positive but you could not prove it (the AI validator decides)
+    "drop_certainty": enum("n/a", "certain", "doubtful"),
+    "blocking_evidence": NS,
     "reason": S,
     "severity": enum("critical", "high", "medium", "low", "info"),
     "cvss_score": {"type": "number", "minimum": 0, "maximum": 10},

@@ -203,3 +203,24 @@ export type AiValidation = {
   poc?: { files: { path: string; content: string }[]; build_cmd: string; run_cmd: string; expected_evidence: string } | null;
 };
 export type FindingPage = Page<FindingRow> & { counts: Record<"open" | "reproduced" | "review" | "all", number>; stats: FindingStats };
+
+export type BenchCaseRef = {
+  id: string; repo_url: string; fix_commit: string; summary?: string | null; severity?: string | null; cwes?: string[];
+  ecosystem?: string | null; language?: string | null; published?: string | null;
+};
+export type BenchOutcome = "proven" | "found" | "screened_out" | "wrong_spot" | "not_scouted" | "missed" | "deleted";
+export type BenchResult = {
+  outcome: BenchOutcome; run_status?: string; run_error?: string | null; hits?: number; other_findings?: number; cost_usd?: number;
+  finding?: { id: number; title: string; status: string } | null;
+};
+export type BenchCase = {
+  id: number; case_id: string; repo_url: string; fix_commit: string; vuln_commit: string | null; run_id: number | null; error: string | null;
+  meta: Omit<BenchCaseRef, "id" | "repo_url" | "fix_commit"> | null;
+  truth: { file: string; ranges: [number, number][]; functions: string[] }[] | null;
+  result: BenchResult | null; live?: { status: string; stage: string | null } | null;
+};
+export type BenchSummary = {
+  cases: number; graded: number; errors: number; running: number; by_outcome: Record<BenchOutcome, number>;
+  recall: number | null; proven_rate: number | null; cost_usd: number; other_findings: number;
+};
+export type Bench = { id: number; name: string; created_at: number; config: { scope: string; overrides: Record<string, unknown> }; summary: BenchSummary; cases?: BenchCase[] };

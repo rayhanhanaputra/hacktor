@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
-import { IconBug, IconHome, IconLogout, IconMenu, IconPlus, IconScan, IconSettings } from "@/components/icons";
+import { IconBug, IconHome, IconLogout, IconMenu, IconPlus, IconScan, IconSettings, IconTarget } from "@/components/icons";
 import { LogoMark } from "@/components/Logo";
 import { api, type Stats, usePoll } from "@/lib/api";
 
@@ -11,6 +11,7 @@ const NAV = [
   { href: "/", label: "Dashboard", icon: IconHome, match: (p: string) => p === "/" },
   { href: "/vulnerabilities", label: "Vulnerabilities", icon: IconBug, match: (p: string) => p.startsWith("/vulnerabilities") || p.startsWith("/findings") },
   { href: "/audits", label: "Audits", icon: IconScan, match: (p: string) => (p.startsWith("/audits") && p !== "/audits/new") || p.startsWith("/runs") },
+  { href: "/benchmarks", label: "Benchmarks", icon: IconTarget, match: (p: string) => p.startsWith("/benchmarks") },
   { href: "/settings", label: "Settings", icon: IconSettings, match: (p: string) => p.startsWith("/settings") },
 ];
 

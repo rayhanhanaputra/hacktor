@@ -77,6 +77,25 @@ CREATE TABLE IF NOT EXISTS costs (
     seconds REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (run_id, stage, engine)
 );
+CREATE TABLE IF NOT EXISTS bench (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    config TEXT NOT NULL,      -- JSON: scope mode + run overrides
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bench_cases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bench_id INTEGER NOT NULL REFERENCES bench(id),
+    case_id TEXT NOT NULL,     -- CVE / GHSA id
+    meta TEXT NOT NULL,        -- JSON: summary, severity, cwes, ecosystem, published
+    repo_url TEXT NOT NULL,
+    fix_commit TEXT NOT NULL,
+    vuln_commit TEXT,
+    truth TEXT,                -- JSON: [{file, ranges: [[a,b]], functions: [...]}] (pre-fix side)
+    run_id INTEGER,
+    result TEXT,               -- JSON grading, set once the audit is finished
+    error TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_findings_run ON findings(run_id, status);
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
 """
@@ -85,7 +104,8 @@ CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
 MIGRATIONS = {  # table -> {column: type}; added if an older DB lacks them
     "findings": {"cvss": "REAL", "cvss_vector": "TEXT", "privilege": "TEXT", "found_by": "TEXT",
                  "screened_by": "TEXT", "patch_review": "TEXT", "evidence": "TEXT", "triage": "TEXT",
-                 "revalidation": "TEXT", "validation_mode": "TEXT", "ai_validation": "TEXT"},
+                 "revalidation": "TEXT", "validation_mode": "TEXT", "ai_validation": "TEXT",
+                 "screen_doubt": "INTEGER"},
     "targets": {"analysis": "TEXT"},
 }
 
