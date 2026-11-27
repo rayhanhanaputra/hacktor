@@ -17,6 +17,7 @@ const OUTCOME: Record<BenchOutcome, { l: string; tone: string; hint: string }> =
   not_scouted: { l: "Not scouted", tone: "bad", hint: "The fixed file never became an audit target" },
   missed: { l: "Missed", tone: "bad", hint: "The fixed file was audited; nothing found there" },
   deleted: { l: "Audit deleted", tone: "", hint: "" },
+  cancelled: { l: "Cancelled", tone: "", hint: "The audit was cancelled: not counted in recall" },
 };
 const pct = (x: number | null | undefined) => (x == null ? "–" : `${Math.round(x * 100)}%`);
 

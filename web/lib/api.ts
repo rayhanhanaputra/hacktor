@@ -112,7 +112,7 @@ export type RunConfig = {
   preset: string; routing: Routing | null; validate_gateway: boolean; gateway_model: string | null; include_paths: string[]; exclude_globs: string[]; extensions: string[];
   max_targets: number; max_validate: number; max_patch: number; max_ai_validate: number; scout_batch_size: number; max_scout_files: number;
   concurrency: number; validate_attempts: number; validate_timeout_s: number; sandbox_run_timeout_s: number;
-  agent_timeout_s: number; agent_retries: number; per_call_budget_usd: number; run_budget_usd: number; keep_clone: boolean; install_deps: boolean; deps_timeout_s: number;
+  agent_timeout_s: number; agent_retries: number; per_call_budget_usd: number; run_budget_usd: number; keep_clone: boolean; install_deps: boolean; ai_poc_rounds: number; run_token_budget: number; deps_timeout_s: number;
   sandbox_image: string; sandbox_memory: string; sandbox_cpus: string; ref: string | null; sandbox_runtime: string;
   validate_mode: "auto" | "harness" | "kernel-vm"; validate_privileges: string[];
   kernel_image: string; kernel_build_timeout_s: number; kernel_vm_timeout_s: number;
@@ -208,7 +208,7 @@ export type BenchCaseRef = {
   id: string; repo_url: string; fix_commit: string; summary?: string | null; severity?: string | null; cwes?: string[];
   ecosystem?: string | null; language?: string | null; published?: string | null;
 };
-export type BenchOutcome = "proven" | "found" | "refuted" | "screened_out" | "wrong_spot" | "not_scouted" | "missed" | "deleted";
+export type BenchOutcome = "proven" | "found" | "refuted" | "cancelled" | "screened_out" | "wrong_spot" | "not_scouted" | "missed" | "deleted";
 export type BenchResult = {
   outcome: BenchOutcome; run_status?: string; run_error?: string | null; hits?: number; other_findings?: number; cost_usd?: number;
   finding?: { id: number; title: string; status: string } | null;

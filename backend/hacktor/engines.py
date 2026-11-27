@@ -193,10 +193,10 @@ def _source_excerpt(repo_dir: Path, path: str, line: int | None, budget: int) ->
 MANIFESTS = ("pyproject.toml", "setup.cfg", "requirements.txt", "package.json", "tsconfig.json", "composer.json",
              "Gemfile", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle.kts", "go.mod", "Cargo.toml",
              "CMakeLists.txt", "meson.build", "Makefile")
-LAYOUT_STAGES = ("analyst", "screen", "validate", "ai_validate", "patch")
+LAYOUT_STAGES = ("analyst", "validate", "ai_validate")  # where paths/imports matter; tokens elsewhere
 
 
-def _layout(repo_dir: Path, near: str, limit: int = 400) -> str:
+def _layout(repo_dir: Path, near: str, limit: int = 250) -> str:
     """The gateway cannot list the repository: give it the file tree (files near the target
     first) so imports, package names and include paths in PoCs are right."""
     skip = {".git", "node_modules", "vendor", "target", "build", "dist", "__pycache__"}

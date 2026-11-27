@@ -456,13 +456,13 @@ def _ai_finding(rid, status, title):
                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (rid, title, "app/db.py", 10, "find_user", "sqli", status, "high", "high",
                                                            "claude", "d", time.time()))
 air = new_run()
-f_conf, f_ref, f_inc, f_done, f_echo = (_ai_finding(air, s, n) for s, n in
-                                        (("kept_static", "conf"), ("kept", "ref"), ("kept_static", "inc"), ("reproduced", "done"),
-                                         ("kept_static", "echo")))
+f_conf, f_ref, f_inc, f_done, f_echo, f_lazy = (_ai_finding(air, s, n) for s, n in
+                                                (("kept_static", "conf"), ("kept", "ref"), ("kept_static", "inc"), ("reproduced", "done"),
+                                                 ("kept_static", "echo"), ("kept_static", "lazy")))
 db.update("findings", f_echo, screen_doubt=1, screened_by="codex:gpt")
 calls, plans = [], {"conf": ["needs_poc", "confirmed"], "ref": ["refuted", "refuted"], "inc": ["needs_poc"] * 4,
-                    "echo": ["refuted", "refuted"]}
-poc = {"files": [{"path": "poc.py", "content": "print(1)"}], "build_cmd": "true", "run_cmd": "python3 poc.py", "expected_evidence": "payload in query"}
+                    "echo": ["refuted", "refuted"], "lazy": ["confirmed", "confirmed"]}
+poc = {"files": [{"path": "poc.py", "content": "import sys; sys.path.insert(0, '/src/app'); import db; print(db.find_user(\"' OR 1=1\"))"}], "build_cmd": "true", "run_cmd": "python3 poc.py", "expected_evidence": "payload in query"}
 no_poc = {"files": [], "build_cmd": "", "run_cmd": "", "expected_evidence": ""}
 
 
@@ -494,7 +494,9 @@ ok(st["inc"]["status"] == "kept_static" and json.loads(st["inc"]["ai_validation"
    "no final verdict after the last PoC round -> inconclusive, stays for a human")
 ok(st["done"]["status"] == "reproduced" and all(c[0] != "done" for c in calls), "sandbox-decided findings are not AI-validated")
 ok(all(c[1] == "codex" and c[2] == "ai_validate" for c in calls), "cross routing: the engine that did not find it validates")
-ok(len(ran) == 4 and [c[3] for c in calls if c[0] == "inc"] == [False, False, False, True], "PoC rounds are bounded and the last asks for a final verdict")
+ok(len(ran) == 3 and [c[3] for c in calls if c[0] == "inc"] == [False, False, True], "PoC rounds are bounded and the last asks for a final verdict")
+ok(st["lazy"]["status"] == "kept_static" and [c[0] for c in calls].count("lazy") == 2,
+   "a confirmation without a PoC run that drove the real code is not accepted: a human decides")
 ok(json.loads(st["conf"]["ai_validation"])["proof"] == "sandbox", "a confirmation after a PoC run is marked as sandbox proof")
 
 # ---------------------------------------------------------------- benchmark (known CVEs)
@@ -591,5 +593,38 @@ lay = engines._layout(lr, "b/c/y.py").splitlines()
 ok(lay[:2] == ["b/c/y.py", "b/c/z.py"] and ".git/HEAD" not in lay and not any("node_modules" in x for x in lay), f"gateway layout ({lay})")
 ok("--- pyproject.toml" in engines._manifests(lr), "gateway PoC stages see build manifests")
 ok(PRESETS["gateway-only"].screen.engine == "gateway" and PRESETS["gateway-only"].ai_validate.engine == "gateway", "gateway-only preset")
+
+# token budget (the gateway reports tokens, not dollars)
+tb = new_run("running", RunConfig(run_token_budget=1000))
+db.execute("INSERT INTO costs(run_id,stage,engine,usd,input_tokens,output_tokens,calls) VALUES (?,?,?,?,?,?,?)", (tb, "analyst", "gateway", 0, 700, 400, 1))
+try:
+    ctx_for(tb, run_token_budget=1000).check()
+    ok(False, "token budget stops new work")
+except pipeline.BudgetExceeded as e:
+    ok("token budget" in str(e), "token budget stops new work")
+# refusals: another engine the audit already uses takes the item; gateway-only has none
+from hacktor.config import Routing  # noqa: E402
+rc = ctx_for(new_run())
+rc.routing = PRESETS["cross"].model_copy(update={"screen": EngineSpec(engine="gateway")})
+seen_eng = []
+def _refuse_claude(stage, spec, *a, **k):
+    seen_eng.append(spec.engine)
+    if spec.engine == "claude":
+        raise engines.EngineRefused("safeguards flagged")
+    return engines.AgentResult(data={}, engine=spec.engine, cost_usd=0, seconds=0)
+rc._ask = _refuse_claude
+rc.ask("screen", EngineSpec(engine="claude"), "p", {}, "t")
+ok(seen_eng[:1] == ["claude"] and seen_eng[1] != "claude", f"a refused item is retried on another configured engine ({seen_eng})")
+rc.routing = PRESETS["gateway-only"]
+def _refuse_all(stage, spec, *a, **k):
+    raise engines.EngineRefused("no")
+rc._ask = _refuse_all
+try:
+    rc.ask("screen", EngineSpec(engine="gateway"), "p", {}, "t"); ok(False, "x")
+except engines.EngineRefused:
+    ok(True, "with one engine configured, a refusal is reported, not rerouted to an unused engine")
+# a cancelled benchmark audit is not a miss
+cr = new_run("cancelled")
+ok(bench.grade({"run_id": cr, "truth": "[]"})["outcome"] == "cancelled", "cancelled benchmark audits are not graded as misses")
 
 sys.exit(1 if FAILED else 0)

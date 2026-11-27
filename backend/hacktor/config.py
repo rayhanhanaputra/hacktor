@@ -209,7 +209,8 @@ class RunConfig(BaseModel):
     max_targets: int = Field(25, ge=1, le=1000)           # targets handed to analysts
     max_validate: int = Field(15, ge=0, le=1000)          # candidates that get sandbox validation
     max_patch: int = Field(10, ge=0, le=1000)
-    max_ai_validate: int = Field(30, ge=0, le=1000)    # findings the AI validator judges (sandbox couldn't decide)
+    max_ai_validate: int = Field(10, ge=0, le=1000)    # findings the AI validator judges (sandbox couldn't decide)
+    ai_poc_rounds: int = Field(2, ge=0, le=5)          # sandbox PoC rounds the AI validator may ask for per finding
 
     # --- agent loop limits (the "give-up conditions") ------------------------
     concurrency: int = Field(4, ge=1, le=32)
@@ -220,6 +221,8 @@ class RunConfig(BaseModel):
     agent_retries: int = Field(2, ge=0, le=5)             # retries after a transient engine error (backoff 30s, 90s, ...)
     per_call_budget_usd: float = Field(3.0, gt=0)         # claude --max-budget-usd
     run_budget_usd: float = Field(150.0, gt=0)            # stop scheduling new work beyond this (known + estimated USD)
+    run_token_budget: int = Field(0, ge=0)                # 0 = off; else stop scheduling new work past this many tokens
+                                                          # (in + out, every engine). The gateway reports tokens, not USD.
 
     # --- sandbox -------------------------------------------------------------
     sandbox_image: str = Field("hacktor-sandbox:latest", pattern=DOCKER_IMAGE)

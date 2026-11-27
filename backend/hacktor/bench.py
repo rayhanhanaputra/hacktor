@@ -178,6 +178,8 @@ def grade(case: dict) -> dict | None:
         return {"outcome": "deleted"}
     if run["status"] in ("queued", "running"):
         return None
+    if run["status"] == "cancelled":
+        return {"outcome": "cancelled", "run_status": "cancelled", "run_error": run["error"], "cost_usd": db.run_cost(case["run_id"])}
     truth = json.loads(case["truth"])
     files = {t["file"]: t for t in truth}
     findings = db.rows("SELECT id, file, line, function, status, title, ai_validation FROM findings WHERE run_id=?", (case["run_id"],))
@@ -226,13 +228,14 @@ def refresh(bench_id: int) -> list[dict]:
     return out
 
 
-OUTCOMES = ("proven", "found", "refuted", "screened_out", "wrong_spot", "not_scouted", "missed", "deleted")
+OUTCOMES = ("proven", "found", "refuted", "screened_out", "wrong_spot", "not_scouted", "missed", "deleted", "cancelled")
+UNGRADED = ("deleted", "cancelled")  # no verdict on the tool: left out of recall
 
 
 def summary(cases: list[dict]) -> dict:
     done = [c for c in cases if c.get("result")]
     by = {o: sum(1 for c in done if c["result"]["outcome"] == o) for o in OUTCOMES}
-    n = len(done)
+    n = len([c for c in done if c["result"]["outcome"] not in UNGRADED])
     other = sum(c["result"].get("other_findings", 0) for c in done)
     return {"cases": len(cases), "graded": n, "errors": sum(1 for c in cases if c.get("error")),
             "running": sum(1 for c in cases if c.get("run_id") and not c.get("result")), "by_outcome": by,

@@ -194,6 +194,11 @@ def add_cost(run_id: int, stage: str, engine: str, usd: float, seconds: float,
     )
 
 
+def run_tokens(run_id: int) -> int:
+    r = row("SELECT COALESCE(SUM(input_tokens + output_tokens),0) AS t FROM costs WHERE run_id=?", (run_id,))
+    return int(r["t"]) if r else 0
+
+
 def run_cost(run_id: int) -> float:
     r = row("SELECT COALESCE(SUM(usd),0) AS t FROM costs WHERE run_id=?", (run_id,))
     return float(r["t"]) if r else 0.0

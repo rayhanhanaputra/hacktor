@@ -70,6 +70,8 @@ class Ctx:
             raise Cancelled()
         if db.run_cost(self.run_id) >= self.cfg.run_budget_usd:
             raise BudgetExceeded(f"run budget ${self.cfg.run_budget_usd:.2f} reached")
+        if self.cfg.run_token_budget and db.run_tokens(self.run_id) >= self.cfg.run_token_budget:
+            raise BudgetExceeded(f"run token budget {self.cfg.run_token_budget:,} reached")
 
     def log(self, stage: str, msg: str, level: str = "info") -> None:
         db.event(self.run_id, stage, msg, level)
@@ -87,6 +89,13 @@ class Ctx:
             spec = self._fallback(spec)
         try:
             return self._ask(stage, spec, prompt_text, schema, tag, context)
+        except engines.EngineRefused as e:
+            # one model's safeguards declined this item: let another engine this audit already uses try it
+            alt = next((x for x in self._configured() if x.engine != spec.engine and x.engine not in self.blocked), None)
+            if alt is None or not fallback:  # analysts: the other engines already cover the target
+                raise
+            self.log(stage, f"{spec_label(spec)} declined [{tag}] ({str(e)[:120]}); retrying on {spec_label(alt)}", "warn")
+            return self._ask(stage, alt, prompt_text, schema, tag, context)
         except engines.EngineBlocked as e:
             with self._lock:
                 first = spec.engine not in self.blocked
@@ -100,6 +109,12 @@ class Ctx:
             if not fallback:
                 raise
             return self._ask(stage, self._fallback(spec), prompt_text, schema, tag, context)
+
+    def _configured(self) -> list[EngineSpec]:
+        r = self.routing
+        specs = [*r.analyst, r.scout, r.validate, r.patch]
+        specs += [x for x in (r.screen, r.patch_review, r.triage, r.ai_validate) if isinstance(x, EngineSpec)]
+        return specs
 
     def _fallback(self, spec: EngineSpec) -> EngineSpec:
         other = next((e for e in ("codex", "claude") if e != spec.engine and e not in self.blocked), None)
@@ -498,7 +513,6 @@ def stage_validate(ctx: Ctx) -> None:
 
 
 # ========================================================================= AI validate
-AI_POC_ROUNDS = 3
 
 
 def stage_ai_validate(ctx: Ctx) -> None:
@@ -549,10 +563,10 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
     rounds: list[dict] = []
     d: dict = {}
     pushed = False
-    for n in range(AI_POC_ROUNDS + 1):
-        last = n == AI_POC_ROUNDS or not can_run
+    for n in range(ctx.cfg.ai_poc_rounds + 1):
+        last = n == ctx.cfg.ai_poc_rounds or not can_run
         note = ("PoC rounds left: none. Give a final verdict (confirmed / refuted / inconclusive)." if last
-                else f"PoC rounds left: {AI_POC_ROUNDS - n}.")
+                else f"PoC rounds left: {ctx.cfg.ai_poc_rounds - n}.")
         p = engines.prompt("ai_validate", finding=_finding_brief(f), why=_why_not_sandboxed(f), deps=_deps_prompt(ctx),
                            rounds=(json.dumps(rounds, indent=1) if rounds else "none yet") + "\n\n" + note)
         try:
@@ -565,6 +579,13 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
                       ai_validation={"verdict": "error", "reasoning": str(e)[:500], "by": spec.engine, "rounds": rounds})
             return
         d = res.data
+        if d["verdict"] == "confirmed" and not any(r.get("round") for r in rounds) and not last and not pushed:
+            # A confirmation from reasoning alone was rubber-stamping in benchmarks (same model finding and
+            # judging). Ask for the evidence first.
+            pushed = True
+            rounds.append({"round": 0, "note": "Confirmation not accepted without a test. Write a PoC that runs the "
+                           "real code from /src on the attacker input and prints the effect."})
+            continue
         if d["verdict"] == "refuted" and not rounds and not last and not pushed:
             # Benchmarks: validators refuted real CVEs on reasoning alone. Make it test the guard first.
             pushed = True
@@ -582,7 +603,8 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
         except ValueError as e:
             out = f"PoC rejected: {e}"
         rounds.append({"round": n + 1, "build_cmd": d["poc"]["build_cmd"], "run_cmd": d["poc"]["run_cmd"],
-                       "expected_evidence": d["poc"]["expected_evidence"], "output_tail": out})
+                       "expected_evidence": d["poc"]["expected_evidence"], "output_tail": out,
+                       "real_code": _uses_real_code(f, d["poc"])})
         ctx.log("ai_validate", f"#{f['id']}: PoC round {n + 1} ran in the sandbox")
     verdict = d.get("verdict", "inconclusive")
     if verdict == "needs_poc":
@@ -591,6 +613,11 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
     if verdict == "refuted" and not ran and _echo_of_screener(f, res.engine):
         # the same engine that doubted it at screening refuting it again, untested, is not a second opinion
         ctx.log("ai_validate", f"#{f['id']}: untested refutation by the screener's own engine; kept for human review")
+        verdict = "inconclusive"
+    if verdict == "confirmed" and can_run and not any(r.get("real_code") for r in ran):
+        # the orchestrator, not the model, decides what counts as proof: no PoC that drove the real
+        # code ran, so this is a lead for a human, not a confirmation
+        ctx.log("ai_validate", f"#{f['id']}: confirmed without a PoC that ran the real code; kept for human review")
         verdict = "inconclusive"
     status = {"confirmed": "ai_confirmed", "refuted": "ai_refuted"}.get(
         verdict, "not_reproduced" if f["status"] == "not_reproduced" else "kept_static")
@@ -603,6 +630,16 @@ def _ai_validate_one(ctx: Ctx, f: dict, route, can_run: bool) -> None:
             + (f" after {len(ran)} sandbox PoC round(s)" if ran else ""))
     if status == "ai_confirmed":
         notify.reproduced(f["id"], "AI-validated")
+
+
+def _uses_real_code(f: dict, poc: dict) -> bool:
+    """Did the PoC load the project's own code (vs. a reimplementation)? It must reference the
+    mounted source (/src, or /deps where builds and the full tree live) and the target file's
+    module / file name."""
+    text = "\n".join([poc.get("build_cmd") or "", poc.get("run_cmd") or "",
+                      *[fl.get("content") or "" for fl in poc.get("files") or []]])
+    stem = Path(f.get("file") or "").stem
+    return ("/src" in text or "/deps" in text) and bool(stem) and stem in text
 
 
 def _echo_of_screener(f: dict, engine: str) -> bool:

@@ -123,6 +123,8 @@ export default function SettingsView() {
                 {num("Max PoCs", d.max_validate, (n) => set({ max_validate: n }), "Findings that get sandbox validation.")}
                 {num("Max patches", d.max_patch, (n) => set({ max_patch: n }), "Reproduced findings that get a candidate patch.")}
                 {num("Max AI validations", d.max_ai_validate, (n) => set({ max_ai_validate: n }), "Findings the sandbox can't decide that the AI validator judges.")}
+                {num("AI validator PoC rounds", d.ai_poc_rounds, (n) => set({ ai_poc_rounds: n }), "Sandbox PoC runs the validator may ask for per finding. Each round resends the code: the biggest token cost.")}
+                {num("Token budget per audit", d.run_token_budget, (n) => set({ run_token_budget: n }), "Input + output tokens across all engines; 0 = off. The custom gateway reports tokens, not dollars.", 100000, 0)}
                 {num("Budget per audit (USD)", d.run_budget_usd, (n) => set({ run_budget_usd: n }), codexUnpriced ? "Counts Claude only until Codex prices are set (Codex tab)." : "No new agent work is scheduled past this.", 5, 1)}
                 {num("Budget per agent call (USD)", d.per_call_budget_usd, (n) => set({ per_call_budget_usd: n }), "Passed to claude --max-budget-usd.", 0.5, 0.1)}
                 {num("PoC attempts", d.validate_attempts, (n) => set({ validate_attempts: n }), "Write → run → feedback iterations before giving up.", 1, 1)}
