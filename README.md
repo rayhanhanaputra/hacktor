@@ -168,6 +168,16 @@ The repository under audit is **untrusted input**:
 - Logins: no public sign-up, scrypt passwords, `HttpOnly` session cookies, CSRF header, rate-limited
   login. Every `/api` route requires a session.
 
+> [!WARNING]
+> **Known limitation:** read-only is not repo-only. The agents' file reads are not confined to
+> the clone, so a prompt injection planted in an audited repo could steer an agent into reading
+> other files your user can read (e.g. `~/.aws/credentials`) and quoting them in a finding. The
+> agents have no shell or web access, so nothing is sent out directly, but the text would land in
+> your database and in any report you export. Run hacktor as a dedicated user with no secrets in
+> its home directory (as [DEPLOY.md](DEPLOY.md) does), and read findings before sharing them.
+
+Found a security bug in hacktor itself? See [SECURITY.md](SECURITY.md).
+
 ## 💸 Cost controls
 
 Hard caps on every funnel stage (`max_targets`, `max_validate`, `max_ai_validate`, `max_patch`).
